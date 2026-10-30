@@ -7,6 +7,7 @@ use clp_s_format::OpenOptions;
 use clp_s_resources::BufferPool;
 use clp_s_resources::BufferPoolConfig;
 use clp_s_resources::MemoryBudget;
+use clp_s_resources::PooledBuffer;
 use clp_s_table::DEFAULT_BATCH_NUM_ROWS;
 
 use crate::ReadError;
@@ -99,6 +100,23 @@ impl ReaderContext {
     #[must_use]
     pub const fn memory_budget(&self) -> &Arc<MemoryBudget> {
         &self.memory_budget
+    }
+
+    /// Reserves `size` bytes of the memory budget and acquires a pooled buffer for them.
+    ///
+    /// # Returns
+    ///
+    /// The buffer on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// * Forwards [`MemoryBudget::try_reserve`]'s return values on failure.
+    /// * Forwards [`BufferPool::acquire`]'s return values on failure.
+    pub(crate) fn acquire_stream_buffer(&self, size: u64) -> Result<PooledBuffer, ReadError> {
+        let reservation = self.memory_budget.try_reserve(size)?;
+        Ok(self.buffer_pool.acquire(size, reservation)?)
     }
 }
 

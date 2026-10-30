@@ -807,7 +807,7 @@ impl Scan {
     ///
     /// * [`ReadError::Resource`] if the scan's token is cancelled.
     /// * Forwards [`Self::leading_columns_to_decode`]'s return values on failure.
-    /// * Forwards [`Self::acquire_stream_buffer`]'s return values on failure.
+    /// * Forwards [`crate::ReaderContext::acquire_stream_buffer`]'s return values on failure.
     /// * Forwards [`clp_s_io::ArchiveStorage::read_stream`]'s return values on failure.
     /// * Forwards [`clp_s_io::ArchiveStorage::begin_stream`]'s return values on failure.
     /// * Forwards [`LeadingColumns::begin_decode`]'s return values on failure.
@@ -821,7 +821,7 @@ impl Scan {
         let retained = leading_columns
             .as_ref()
             .and_then(|leading_columns| leading_columns.retained.as_ref());
-        let buffer = self.acquire_stream_buffer(
+        let buffer = self.archive.context().acquire_stream_buffer(
             retained.map_or(read.decoded_prefix_size, |retained| retained.size),
         )?;
         let options = self.stream_read_options();
@@ -863,7 +863,6 @@ impl Scan {
     ///
     /// * [`ReadError::Internal`] if no table, stream or stream decode is in progress.
     /// * Forwards [`clp_s_table::ArchiveTables::layout`]'s return values on failure.
-    /// * Forwards [`Self::acquire_stream_buffer`]'s return values on failure.
     /// * Forwards [`StreamReader::restart`]'s return values on failure.
     /// * Forwards [`LeadingColumns::decode`]'s return values on failure.
     /// * Forwards [`TableBytes::new_prefix`]'s return values on failure.
@@ -893,8 +892,10 @@ impl Scan {
         let layout = tables.layout(info.ordinal)?;
         let num_decoded_bytes_before = reader.num_decoded_bytes();
         if is_retained || !reader.try_reclaim() {
-            let buffer = self.acquire_stream_buffer(decoded_prefix_size)?;
-            reader.restart(&mut self.decoder, buffer)?;
+            let context = self.archive.context();
+            reader.restart(&mut self.decoder, || {
+                context.acquire_stream_buffer(decoded_prefix_size)
+            })?;
         }
         if is_retained {
             loaded_columns = LoadedColumns::default();
@@ -1016,25 +1017,19 @@ impl Scan {
     /// Returns an error if:
     ///
     /// * [`ReadError::Internal`] if no stream decode that keeps only some columns is in progress.
-    /// * Forwards [`Self::acquire_stream_buffer`]'s return values on failure.
+    /// * Forwards [`crate::ReaderContext::acquire_stream_buffer`]'s return values on failure.
     /// * Forwards [`StreamReader::continue_in`]'s return values on failure.
     fn reclaim_retained_buffer(&mut self) -> Result<(), ReadError> {
         let missing = || ReadError::Internal("no retained stream decode is in progress".into());
+        let context = self.archive.context();
         let stream = self.stream.as_mut().ok_or_else(missing)?;
         stream.bytes = SharedBytes::new();
         let (Some(reader), Some(retained)) = (&mut stream.reader, &stream.retained) else {
             return Err(missing());
         };
-        if reader.try_reclaim() {
-            return Ok(());
+        if !reader.try_reclaim() {
+            reader.continue_in(context.acquire_stream_buffer(retained.size)?)?;
         }
-        let size = retained.size;
-        let buffer = self.acquire_stream_buffer(size)?;
-        self.stream
-            .as_mut()
-            .and_then(|stream| stream.reader.as_mut())
-            .ok_or_else(missing)?
-            .continue_in(buffer)?;
         Ok(())
     }
 
@@ -1108,24 +1103,6 @@ impl Scan {
                         .into(),
                 )
             })
-    }
-
-    /// Reserves `size` bytes of the memory budget and acquires a pooled buffer for them.
-    ///
-    /// # Returns
-    ///
-    /// The buffer on success.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if:
-    ///
-    /// * Forwards [`clp_s_resources::MemoryBudget::try_reserve`]'s return values on failure.
-    /// * Forwards [`clp_s_resources::BufferPool::acquire`]'s return values on failure.
-    fn acquire_stream_buffer(&self, size: u64) -> Result<PooledBuffer, ReadError> {
-        let context = self.archive.context();
-        let reservation = context.memory_budget().try_reserve(size)?;
-        Ok(context.buffer_pool().acquire(size, reservation)?)
     }
 
     /// # Returns
@@ -1753,8 +1730,14 @@ mod tests {
     {
         const NAME: &str = "logs.ts.clps";
         const SEQ: i64 = 1071;
-        let archive = open(NAME, None)?;
-        let last_table = *archive.tables().last().expect("the archive has tables");
+        let last_table = *open(NAME, None)?
+            .tables()
+            .last()
+            .expect("the archive has tables");
+        let archive = open(
+            NAME,
+            Some(last_table.stream_offset + last_table.uncompressed_size),
+        )?;
         let expected = records_with_seq(NAME, SEQ)?;
         assert_eq!(expected.len(), 1);
         for order in ORDERS {

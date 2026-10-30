@@ -373,7 +373,9 @@ fn stepwise_reads_decode_like_whole_reads_and_restart_while_shared() -> anyhow::
                 let mut kept = None;
                 for target in [prefix_size / 3, prefix_size / 2, prefix_size] {
                     if !reader.try_reclaim() {
-                        reader.restart(&mut decoder, acquire(prefix_size))?;
+                        reader.restart(&mut decoder, || {
+                            Ok::<_, StorageError>(acquire(prefix_size))
+                        })?;
                         num_restarts += 1;
                     }
                     storage.decode_stream_to(&mut reader, &mut decoder, target, &options)?;
@@ -384,6 +386,11 @@ fn stepwise_reads_decode_like_whole_reads_and_restart_while_shared() -> anyhow::
                 }
                 drop(kept);
                 assert!(reader.num_decoded_bytes() >= prefix_size);
+                reader.restart(&mut decoder, || {
+                    assert_eq!(budget.reserved_size(), 0, "{}", path.display());
+                    Ok::<_, StorageError>(acquire(prefix_size))
+                })?;
+                storage.decode_stream_to(&mut reader, &mut decoder, prefix_size, &options)?;
                 assert_eq!(reader.finish()?, whole, "{}", path.display());
             }
         }

@@ -301,8 +301,8 @@ impl ArchiveStorage {
     /// # Panics
     ///
     /// Panics if `decoder` did not begin the reader's current session, if the reader's decoded
-    /// bytes are shared (see [`StreamReader::try_reclaim`]), or if `target_size` exceeds the
-    /// planned prefix.
+    /// bytes are shared (see [`StreamReader::try_reclaim`]), if a restart of the reader failed, or
+    /// if `target_size` exceeds the planned prefix.
     pub fn decode_stream_to(
         &self,
         reader: &mut StreamReader,
@@ -571,20 +571,34 @@ impl StreamReader {
         Ok(self.session.continue_in(buffer)?)
     }
 
-    /// Restarts the decode from the beginning of the frame into `buffer`, keeping every decoded
-    /// byte, and leaves the current buffer to whoever still shares it.
+    /// Restarts the decode from the beginning of the frame, keeping every decoded byte, into the
+    /// buffer `acquire_buffer` returns once the current buffer is released to whoever still shares
+    /// it. On failure, the reader holds no buffer and can't decode further.
+    ///
+    /// # Type Parameters
+    ///
+    /// * `ErrorType` - The error type of `acquire_buffer`.
+    /// * `AcquireBuffer` - Acquires the buffer to decode into.
     ///
     /// # Errors
     ///
     /// Returns an error if:
     ///
+    /// * Forwards `acquire_buffer`'s return values on failure.
     /// * Forwards [`StreamDecoder::begin`]'s return values on failure.
-    pub fn restart(
+    pub fn restart<
+        ErrorType: From<StorageError>,
+        AcquireBuffer: FnOnce() -> Result<PooledBuffer, ErrorType>,
+    >(
         &mut self,
         decoder: &mut StreamDecoder,
-        buffer: PooledBuffer,
-    ) -> Result<(), StorageError> {
-        self.session = decoder.begin(&self.read, buffer)?;
+        acquire_buffer: AcquireBuffer,
+    ) -> Result<(), ErrorType> {
+        self.session.release_buffer();
+        let buffer = acquire_buffer()?;
+        self.session = decoder
+            .begin(&self.read, buffer)
+            .map_err(StorageError::from)?;
         match &mut self.input {
             StreamInput::Frame { position, .. } => *position = 0,
             StreamInput::Chunks {

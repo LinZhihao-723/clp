@@ -346,7 +346,7 @@ impl StreamDecodeSession {
     ///
     /// # Panics
     ///
-    /// Panics if `decoder` is not decoding this session, or if the buffer is shared.
+    /// Panics if `decoder` is not decoding this session, or if the buffer is shared or released.
     pub fn push_chunk(
         &mut self,
         decoder: &mut StreamDecoder,
@@ -385,7 +385,7 @@ impl StreamDecodeSession {
     ///
     /// # Panics
     ///
-    /// Panics if `decoder` is not decoding this session, if the buffer is shared, or if
+    /// Panics if `decoder` is not decoding this session, if the buffer is shared or released, or if
     /// `target_size` exceeds the planned prefix.
     pub fn decode_until(
         &mut self,
@@ -518,6 +518,13 @@ impl StreamDecodeSession {
         Ok(())
     }
 
+    /// Releases the buffer, leaving it to whoever still shares bytes from it; the session holds no
+    /// decoded bytes afterwards and can't decode further.
+    pub fn release_buffer(&mut self) {
+        self.owned = None;
+        self.shared = None;
+    }
+
     /// Finishes the session.
     ///
     /// # Returns
@@ -557,7 +564,7 @@ impl StreamDecodeSession {
     ///
     /// # Panics
     ///
-    /// Panics if the buffer is shared.
+    /// Panics if the buffer is shared or released.
     fn decode_in_place(
         &mut self,
         decoder: &mut StreamDecoder,
@@ -576,7 +583,7 @@ impl StreamDecodeSession {
         let buffer = self
             .owned
             .as_mut()
-            .expect("the session's buffer must not be shared while decoding");
+            .expect("the session's buffer must not be shared or released while decoding");
         let mut output = PrefixBuffer::new(buffer.as_mut_vec(), limit);
         let mut out_buffer = OutBuffer::around_pos(&mut output, self.output_position);
         let mut consumed = 0;
@@ -628,7 +635,7 @@ impl StreamDecodeSession {
     ///
     /// # Panics
     ///
-    /// Panics if the buffer is shared, or if the session keeps every decoded byte.
+    /// Panics if the buffer is shared or released, or if the session keeps every decoded byte.
     fn decode_retained(
         &mut self,
         decoder: &mut StreamDecoder,
@@ -645,7 +652,7 @@ impl StreamDecodeSession {
         let kept = self
             .owned
             .as_mut()
-            .expect("the session's buffer must not be shared while decoding")
+            .expect("the session's buffer must not be shared or released while decoding")
             .as_mut_vec();
         let StreamDecoder { context, ring, .. } = decoder;
         let mut consumed = 0;
