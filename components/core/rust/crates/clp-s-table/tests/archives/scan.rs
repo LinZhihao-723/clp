@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::num::NonZeroU32;
+use std::ops::Range;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -78,6 +79,30 @@ fn integers(batch: ColumnBatch<'_>) -> Vec<i64> {
         ColumnBatch::DeltaInt64(values) => values.to_vec(),
         _ => panic!("the column holds integers"),
     }
+}
+
+/// # Returns
+///
+/// The bytes of `columns` of the ERT `bytes` back to back, located by `column_ranges`, on success.
+///
+/// # Errors
+///
+/// Returns an error if:
+///
+/// * Forwards [`usize::try_from`]'s return values on failure.
+fn compact_columns(
+    bytes: &TableBytes,
+    column_ranges: &[Range<u64>],
+    columns: &ColumnSet,
+) -> anyhow::Result<Vec<u8>> {
+    let mut compact = Vec::new();
+    for column in columns.iter() {
+        let range = &column_ranges[column.get() as usize];
+        compact.extend_from_slice(
+            &bytes.as_bytes()[usize::try_from(range.start)?..usize::try_from(range.end)?],
+        );
+    }
+    Ok(compact)
 }
 
 /// # Returns
@@ -295,13 +320,7 @@ fn scans_of_column_rows_resume_over_more_rows() -> anyhow::Result<()> {
             Ok(())
         })?;
 
-        let mut compact = Vec::new();
-        for column in columns.iter() {
-            let range = &column_ranges[column.get() as usize];
-            compact.extend_from_slice(
-                &bytes.as_bytes()[usize::try_from(range.start)?..usize::try_from(range.end)?],
-            );
-        }
+        let compact = compact_columns(&bytes, &column_ranges, &columns)?;
         let rows_begin = compact.len() - info.num_rows as usize * VALUE_SIZE;
         let compact = SharedBytes::from(compact);
         let load = |num_rows: u32| -> anyhow::Result<Table> {
@@ -349,6 +368,182 @@ fn scans_of_column_rows_resume_over_more_rows() -> anyhow::Result<()> {
             "{last:?}: {result:?}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn compact_loads_of_some_columns_scan_like_the_whole_table() -> anyhow::Result<()> {
+    const WINDOW_NUM_ROWS: u32 = 64;
+    let archive = OpenedArchive::open(&fixture("logs.ts"))?;
+    let bytes = archive
+        .table_bytes()?
+        .into_iter()
+        .max_by_key(|bytes| bytes.info().num_rows)
+        .context("the archive has tables")?;
+    let table = Arc::new(Table::load(Arc::clone(&archive.tables), bytes.clone())?);
+    let layout = Arc::clone(table.layout());
+    let num_columns = layout.num_columns();
+    let integers_columns: Vec<ColumnIndex> = layout
+        .columns()
+        .iter()
+        .enumerate()
+        .take_while(|(_, spec)| spec.encoding.row_size().is_some())
+        .filter(|(_, spec)| {
+            matches!(
+                spec.encoding,
+                ColumnEncoding::Int64 | ColumnEncoding::DeltaInt64
+            )
+        })
+        .map(|(position, _)| ColumnIndex::new(u32::try_from(position).expect("few columns")))
+        .collect();
+    let info = TableInfo {
+        stream_offset: 0,
+        ..*bytes.info()
+    };
+    let num_leading_columns = integers_columns
+        .last()
+        .context("the table has integer columns")?
+        .get() as usize
+        + 1;
+    let column_ranges = layout
+        .leading_column_ranges(&info, num_leading_columns)?
+        .context("the leading columns are fixed-width")?;
+    let mut columns = ColumnSet::empty(num_columns);
+    for column in &integers_columns {
+        columns.insert(*column);
+    }
+    assert!(
+        columns.num_leading_columns() > integers_columns.len() + 1,
+        "the columns have gaps"
+    );
+    let demand = Arc::new(ColumnDemand::new(
+        columns.clone(),
+        ColumnSet::empty(num_columns),
+    ));
+    let mut expected = Vec::new();
+    scan_all(&table, Arc::clone(&demand), WINDOW_NUM_ROWS, |batch| {
+        for column in columns.iter() {
+            expected.push(integers(batch.column(column)?));
+        }
+        Ok(())
+    })?;
+
+    let compact = SharedBytes::from(compact_columns(&bytes, &column_ranges, &columns)?);
+    let loaded = Arc::new(Table::load_columns(
+        Arc::clone(&archive.tables),
+        TableBytes::new_prefix(&compact, info)?,
+        &columns,
+    )?);
+    for position in 0..num_columns {
+        let column = ColumnIndex::new(position);
+        assert_eq!(
+            loaded.is_column_loaded(column),
+            columns.contains(column),
+            "{column:?}"
+        );
+    }
+    let mut actual = Vec::new();
+    scan_all(&loaded, demand, WINDOW_NUM_ROWS, |batch| {
+        for column in columns.iter() {
+            actual.push(integers(batch.column(column)?));
+        }
+        Ok(())
+    })?;
+    assert_eq!(actual, expected);
+
+    let short = compact.slice(..compact.len() - 1);
+    let result = Table::load_columns(
+        Arc::clone(&archive.tables),
+        TableBytes::new_prefix(&short, info)?,
+        &columns,
+    );
+    assert!(
+        matches!(result, Err(TableError::ColumnTiling(_))),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+#[test]
+#[should_panic(expected = "only the leading columns of a table can be loaded after")]
+fn tables_loaded_from_some_rows_of_their_leading_columns_cannot_be_loaded_after() {
+    let archive = OpenedArchive::open(&fixture("logs.ts")).expect("the fixture opens");
+    let bytes = archive
+        .table_bytes()
+        .expect("the tables are readable")
+        .into_iter()
+        .max_by_key(|bytes| bytes.info().num_rows)
+        .expect("the archive has tables");
+    let info = TableInfo {
+        stream_offset: 0,
+        ..*bytes.info()
+    };
+    let layout = archive
+        .tables
+        .layout(info.ordinal)
+        .expect("the table has a layout");
+    let mut columns = ColumnSet::empty(layout.num_columns());
+    columns.insert(ColumnIndex::new(0));
+    let value_size = layout.columns()[0]
+        .encoding
+        .value_size()
+        .expect("the first column holds one value per row");
+    let num_rows = info.num_rows / 2;
+    let prefix = bytes
+        .shared_bytes()
+        .slice(..usize::try_from(u64::from(num_rows) * value_size).expect("small table"));
+    let partial = Table::load_column_rows(
+        Arc::clone(&archive.tables),
+        TableBytes::new_prefix(&prefix, info).expect("the prefix lies inside the table"),
+        &columns,
+        num_rows,
+    )
+    .expect("the rows load");
+    let _ = Table::load_after(
+        Arc::clone(&archive.tables),
+        TableBytes::new(bytes.shared_bytes(), info).expect("the table is whole"),
+        partial.loaded_columns(),
+    );
+}
+
+#[test]
+fn leading_column_ranges_tile_fixed_width_columns_only() -> anyhow::Result<()> {
+    let archive = OpenedArchive::open(&fixture("logs.ts"))?;
+    let table = largest(&archive.load_tables()?);
+    let layout = table.layout();
+    let info = *table.info();
+    let num_fixed_width_columns = layout
+        .columns()
+        .iter()
+        .take_while(|spec| spec.encoding.row_size().is_some())
+        .count();
+    assert!(num_fixed_width_columns < layout.columns().len());
+
+    let ranges = layout
+        .leading_column_ranges(&info, num_fixed_width_columns)?
+        .context("the leading columns are fixed-width")?;
+    let mut position = 0;
+    for (range, spec) in ranges.iter().zip(layout.columns()) {
+        let row_size = spec.encoding.row_size().context("fixed-width")?;
+        assert_eq!(
+            *range,
+            position..position + u64::from(info.num_rows) * row_size
+        );
+        position = range.end;
+    }
+    assert_eq!(
+        layout.leading_column_ranges(&info, num_fixed_width_columns + 1)?,
+        None
+    );
+    let truncated = TableInfo {
+        uncompressed_size: position - 1,
+        ..info
+    };
+    let result = layout.leading_column_ranges(&truncated, num_fixed_width_columns);
+    assert!(
+        matches!(result, Err(TableError::ColumnTiling(_))),
+        "{result:?}"
+    );
     Ok(())
 }
 

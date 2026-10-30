@@ -133,6 +133,16 @@ impl ColumnSet {
 
     /// # Returns
     ///
+    /// The number of leading columns of the layout that hold every column of the set.
+    #[must_use]
+    pub fn num_leading_columns(&self) -> usize {
+        self.iter()
+            .last()
+            .map_or(0, |column| column.get() as usize + 1)
+    }
+
+    /// # Returns
+    ///
     /// The dictionaries the columns of the set read in `layout`.
     #[must_use]
     pub fn dictionary_needs(&self, layout: &TableLayout) -> DictionaryNeeds {

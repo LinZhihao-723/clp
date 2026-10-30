@@ -77,14 +77,15 @@ impl Table {
     ///
     /// # Panics
     ///
-    /// Panics if `loaded` lacks a column before its last one (see [`Self::load_columns`]).
+    /// Panics if `loaded` holds the columns of a table loaded by [`Self::load_columns`] or
+    /// [`Self::load_column_rows`].
     pub fn load_after(
         archive: Arc<ArchiveTables>,
         bytes: TableBytes,
         loaded: LoadedColumns,
     ) -> Result<Self, TableError> {
         assert!(
-            loaded.columns.iter().all(Option::is_some),
+            !loaded.is_compact,
             "only the leading columns of a table can be loaded after"
         );
         let info = *bytes.info();
@@ -281,7 +282,7 @@ impl Table {
     /// # Returns
     ///
     /// The checked columns, for [`Self::load_after`] if the table was not loaded by
-    /// [`Self::load_columns`].
+    /// [`Self::load_columns`] or [`Self::load_column_rows`].
     #[must_use]
     pub fn loaded_columns(&self) -> LoadedColumns {
         self.loaded.clone()
@@ -459,11 +460,7 @@ impl Table {
         columns: &ColumnSet,
         tiled: LoadedColumns,
     ) -> Self {
-        let num_columns = columns
-            .iter()
-            .last()
-            .map_or(0, |column| column.get() as usize + 1);
-        let mut loaded = vec![None; num_columns];
+        let mut loaded = vec![None; columns.num_leading_columns()];
         for (column, data) in columns.iter().zip(tiled.columns) {
             loaded[column.get() as usize] = data;
         }
@@ -474,13 +471,14 @@ impl Table {
             loaded: LoadedColumns {
                 columns: loaded,
                 size: tiled.size,
+                is_compact: true,
             },
         }
     }
 }
 
 /// The checked columns of a table loaded from part of its bytes: its leading columns, or the
-/// columns given to [`Table::load_columns`].
+/// columns given to [`Table::load_columns`] or [`Table::load_column_rows`].
 #[derive(Clone, Debug, Default)]
 pub struct LoadedColumns {
     /// The columns up to the last loaded one, by column index; `None` for a column not loaded.
@@ -488,6 +486,10 @@ pub struct LoadedColumns {
 
     /// The end of the last column.
     size: usize,
+
+    /// Whether the columns were loaded from bytes that hold only them, so they don't tile a prefix
+    /// of the table.
+    is_compact: bool,
 }
 
 /// The validated byte ranges of one column inside its ERT.
@@ -554,7 +556,9 @@ impl ColumnData {
         table: TableOrdinal,
         loaded: LoadedColumns,
     ) -> Result<LoadedColumns, TableError> {
-        let LoadedColumns { mut columns, size } = loaded;
+        let LoadedColumns {
+            mut columns, size, ..
+        } = loaded;
         let mut cursor = Cursor {
             bytes,
             position: size,
@@ -590,6 +594,7 @@ impl ColumnData {
         Ok(LoadedColumns {
             columns,
             size: cursor.position,
+            is_compact: false,
         })
     }
 
