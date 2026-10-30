@@ -1,5 +1,8 @@
 //! An opened single-file archive: its index plus lazily loaded dictionaries and stream reads.
 
+use std::cell::RefCell;
+use std::ops::Deref;
+use std::ops::DerefMut;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
@@ -241,7 +244,7 @@ impl ArchiveStorage {
     /// * [`StorageError::Cancelled`] if `options.cancellation_token` is cancelled.
     /// * [`StorageError::Format`] if the stream exceeds [`ReaderLimits::max_packed_stream_size`].
     /// * Forwards [`fetch`]'s return values on failure.
-    /// * Forwards [`allocate`]'s return values on failure.
+    /// * Forwards [`ReadChunk::take`]'s return values on failure.
     /// * Forwards [`StreamDecoder::begin`]'s return values on failure.
     pub fn begin_stream(
         &self,
@@ -265,7 +268,7 @@ impl ArchiveStorage {
             }
         } else {
             StreamInput::Chunks {
-                chunk: allocate(options.chunk_size.clamp(1, range.len().max(1)))?,
+                chunk: ReadChunk::take(options.chunk_size.clamp(1, range.len().max(1)))?,
                 pending: 0..0,
                 next_offset: range.begin,
             }
@@ -552,6 +555,10 @@ impl StreamReader {
     }
 }
 
+thread_local! {
+    static SPARE_READ_CHUNK: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Where a [`StreamReader`] gets the compressed frame from.
 #[derive(Debug)]
 enum StreamInput {
@@ -560,7 +567,7 @@ enum StreamInput {
 
     /// A local file, read one chunk at a time.
     Chunks {
-        chunk: Vec<u8>,
+        chunk: ReadChunk,
 
         /// The bytes of `chunk` not consumed yet.
         pending: std::ops::Range<usize>,
@@ -568,6 +575,70 @@ enum StreamInput {
         /// The file offset of the next chunk.
         next_offset: u64,
     },
+}
+
+/// A buffer that local-file stream reads are read into, taken from and returned to the thread's
+/// spare read chunk.
+#[derive(Debug)]
+struct ReadChunk {
+    /// Initialized bytes, at least `size` of them.
+    bytes: Vec<u8>,
+
+    size: usize,
+}
+
+impl ReadChunk {
+    /// Takes the thread's spare read chunk, growing it to `size` bytes if it is smaller.
+    ///
+    /// # Returns
+    ///
+    /// A chunk of `size` bytes on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// * [`StorageError::Resource`] if the chunk cannot be allocated.
+    fn take(size: u64) -> Result<Self, StorageError> {
+        let allocation_error = || StorageError::Resource(ResourceError::AllocationFailed { size });
+        let size = usize::try_from(size).map_err(|_| allocation_error())?;
+        let mut bytes = SPARE_READ_CHUNK
+            .try_with(|spare| std::mem::take(&mut *spare.borrow_mut()))
+            .unwrap_or_default();
+        if bytes.len() < size {
+            bytes
+                .try_reserve_exact(size - bytes.len())
+                .map_err(|_| allocation_error())?;
+            bytes.resize(size, 0);
+        }
+        Ok(Self { bytes, size })
+    }
+}
+
+impl Deref for ReadChunk {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes[..self.size]
+    }
+}
+
+impl DerefMut for ReadChunk {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes[..self.size]
+    }
+}
+
+impl Drop for ReadChunk {
+    fn drop(&mut self) {
+        let bytes = std::mem::take(&mut self.bytes);
+        let _ = SPARE_READ_CHUNK.try_with(|spare| {
+            let mut spare = spare.borrow_mut();
+            if spare.len() < bytes.len() {
+                *spare = bytes;
+            }
+        });
+    }
 }
 
 /// Fetches `range` from `source`: a zero-copy slice if the source is resident, else a read into a
@@ -648,4 +719,31 @@ fn allocate(size: u64) -> Result<Vec<u8>, StorageError> {
         .map_err(|_| allocation_error())?;
     buffer.resize(size, 0);
     Ok(buffer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ReadChunk;
+
+    #[test]
+    fn read_chunks_are_recycled_on_their_thread_and_grown_on_demand() -> anyhow::Result<()> {
+        let mut chunk = ReadChunk::take(64)?;
+        chunk.fill(7);
+        let allocation = chunk.as_ptr();
+        drop(chunk);
+
+        let smaller = ReadChunk::take(16)?;
+        assert_eq!(smaller.as_ptr(), allocation);
+        assert_eq!(&*smaller, &[7; 16]);
+        let concurrent = ReadChunk::take(16)?;
+        assert_ne!(concurrent.as_ptr(), allocation);
+        assert_eq!(&*concurrent, &[0; 16]);
+        drop((smaller, concurrent));
+
+        let larger = ReadChunk::take(128)?;
+        assert_eq!(larger.len(), 128);
+        assert_eq!(&larger[..64], &[7; 64]);
+        assert_eq!(&larger[64..], &[0; 64]);
+        Ok(())
+    }
 }
