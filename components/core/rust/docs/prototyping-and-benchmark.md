@@ -994,13 +994,15 @@ binary or only the archives splits that cost:
 
 ## Part 4. End-to-end streaming search after the search-path optimizations
 
-Date: 2026-10-27.
+Date: 2026-10-27; the *opt2* follow-up 2026-10-30.
 
 This part measures the streaming-search path of the package (`POST /query/stream`, Spider and the
 in-process Rust reader) before and after the reader's search-path optimizations
 ([design.md](design.md) Part 2 §16) and the service changes
 ([streaming-search-integration-with-spider.md](streaming-search-integration-with-spider.md) §10).
 Presto with the CLP connector and the old Celery path with the C++ `clp-s` are reference columns.
+*after* has the reader changes of rows 1-4 of [design.md](design.md) Part 2 §16.2;
+[the follow-up](#follow-up-rows-5-8-opt2) measures rows 5-8.
 
 ### Summary
 
@@ -1015,7 +1017,11 @@ Presto with the CLP connector and the old Celery path with the C++ `clp-s` are r
   was the only query Presto won before; *after* now takes 55-64 ms against Presto's 83-92 ms.
 - **Against the old Celery path**, *after* is 3.8-4.2x faster on q2, q3 and q3alt, 12-14x on q1,
   7.6-8.5x on lab2 and 19-43x on the small LAB queries. The Celery path also spends 2-3.3x the
-  worker CPU on the same searches (C++ `clp-s` plus the per-task Python of Celery).
+  worker CPU on HDFS and 3.1-6.4x on LAB for the same searches (C++ `clp-s` plus the per-task
+  Python of Celery).
+- **Rows 5-8 speed up the LAB queries whose filter reads only the `id` column.** *opt2* makes
+  lab2 1.49x faster than *after* at 16 workers and 1.15x at 8, and labzero, which matches nothing,
+  1.65x and 1.30x. The other queries are unchanged ([follow-up](#follow-up-rows-5-8-opt2)).
 - **Correct results.** All 348 measured Spider runs returned the reference rows. On the Celery
   path, 228 of 230 runs did; the other 2 silently came back short (see [Caveats](#caveats-2)).
 
@@ -1026,6 +1032,7 @@ Presto with the CLP connector and the old Celery path with the C++ `clp-s` are r
 | Celery | `sbin/search.sh --raw`: the Python CLI's TCP result server, the query scheduler, a Celery query worker with concurrency 8 or 16, and one C++ `clp-s` with network output per archive | The package's C++ `clp-s` (stream protocol v1) | Scheduler poll 0.1 s; 16 archives per Celery group, each group waited for in full before the next; CLI status poll 0.5 s |
 | Spider *before* | `POST /query/stream` with Arrow responses; one Spider task per archive; the in-process Rust reader | Worker at `41f88a8a`, API server at `1b58867d` (the start of this work), the package's earlier coordinator | Coordinator job and result polls 50 / 20 ms; scheduler tick 5 ms, dispatch queue 32; API job-status poll 100 ms per search |
 | Spider *after* | The same path | Worker, API server and coordinator at `267e5204` | Coordinator 10 / 5 ms; scheduler tick 1 ms, dispatch queue 128; one shared API job-status poller at 10 ms |
+| Spider *opt2* | The same path | *after* with only the worker replaced: the reader at `d2954f58` (design.md Part 2 §16.2 rows 1-8) | As *after* |
 | Presto | Presto with the CLP connector, one worker with 8 or 16 drivers, in a kind cluster; LAB queries use `SELECT *` | As in the earlier Arrow benchmark | — |
 
 *Workers* means `spider-worker` containers with one executor each for Spider, the Celery query
@@ -1126,6 +1133,47 @@ lab3 and lab4 show 1.7-2.1 s because the CLI's stdout is block-buffered). On Spi
 q3alt 128 → 63 and lab2 58 → 54, *before* → *after*
 ([streaming-search-integration-with-spider.md](streaming-search-integration-with-spider.md)
 §10.3).
+
+### Follow-up: rows 5-8 (*opt2*)
+
+*opt2* against *after*, plain Arrow, with the method above: blocks *after*, *opt2*, *opt2*, *after*
+at 16 and then 8 workers, 1 warm-up and 3 (HDFS) or 5 (LAB) measured runs per query and block, and
+Presto's node paused. An extra query, labzero (`id: 987654321` on LAB, 0 results, 65 tasks),
+measures LAB archives without a match. All 432 measured runs, and the 120 of the lab1 follow-up
+below, passed the verification above.
+
+| Query | 8: after | 8: opt2 | opt2/after | 16: after | 16: opt2 | opt2/after |
+|---|---|---|---|---|---|---|
+| q1 | 737 | 724 | 1.02x (0.99-1.05) | 603 | 595 | 1.01x (0.99-1.04) |
+| q2 | 3,358 | 3,340 | 1.01x (0.99-1.02) | 2,967 | 2,908 | 1.02x (0.99-1.05) |
+| q3 | 3,506 | 3,523 | 1.00x (0.98-1.02) | 3,019 | 3,035 | 0.99x (0.98-1.03) |
+| q3alt | 3,573 | 3,538 | 1.01x (0.98-1.02) | 2,993 | 2,998 | 1.00x (0.99-1.01) |
+| lab1 | 81 | 76 | 1.06x (0.98-1.16) | 64 | 74 | 0.87x (0.85-1.00) |
+| lab2 | 430 | 374 | 1.15x (1.13-1.17) | 406 | 273 | 1.49x (1.43-1.52) |
+| lab3 | 64 | 65 | 0.99x (0.87-1.02) | 54 | 54 | 1.01x (0.85-1.19) |
+| lab4 | 120 | 121 | 0.99x (0.91-1.07) | 111 | 111 | 1.00x (0.96-1.08) |
+| lab5 | 75 | 75 | 1.00x (0.87-1.03) | 76 | 76 | 1.00x (0.98-1.08) |
+| lab6 | 80 | 76 | 1.06x (0.88-1.13) | 65 | 64 | 1.01x (0.85-1.18) |
+| labzero | 414 | 319 | 1.30x (1.24-1.30) | 399 | 243 | 1.65x (1.55-1.69) |
+
+- **Only lab2 and labzero gain.** Their worker CPU drops 15-23% at 8 and 37-44% at 16 (lab2
+  5.87 → 3.70, labzero 5.76 → 3.23 CPU-s), and at 16 the coordinator, scheduler, storage and
+  database CPU drop by about 40% with the shorter jobs. Every other interval includes 1.00.
+- **lab1 at 16 is noise.** The small LAB queries end in one of two modes about 10 ms apart, and
+  *opt2* landed in the slower one in 7 of 10 runs, with the same worker CPU. Four more interleaved
+  blocks of 1 + 10 runs gave lab1 1.02x (0.99-1.10), with lab3 0.99x and lab6 0.97x as controls.
+- **This *after* matches the one above** within 2-6%, and the per-block medians within about
+  15 ms.
+- **Where lab2's time goes at 16 workers** (*opt2*; 1 warm-up and 8 measured runs per rung, 6 for
+  lab2): running the 65 tasks with no column read (`clp_absent_column: 1`) takes 44 ms, reading
+  and filtering the `id` column (labzero minus that) 199 ms against 343 ms on *after*, and
+  producing and streaming the 336,293 rows (48.7 MB) 29 ms against 15 ms on *after*, consistent
+  with each hit decoding its stream again.
+- **Memory of the API server** with a 10 MB/s client at 8 workers is unchanged: q3alt 62 → 63 MB
+  and lab2 59 → 56 MB peak RSS.
+- **Against the references at 16 workers**, *opt2* is 3.9-14x faster than Celery on HDFS and
+  12-44x on LAB, and 2.0-2.3x faster than Presto on HDFS and 1.5-71x on LAB (lab2: 19,438 ms on
+  Presto, 273 on *opt2*).
 
 ### Caveats
 

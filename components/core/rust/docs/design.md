@@ -4102,9 +4102,9 @@ Part 1, issues 7 and 10). They describe the code as built; each is tested.
 
 ### 16. Search-path performance
 
-**Date:** 2026-10-27. **Scope:** the per-archive search CPU of the reader on the Spider
-streaming-search path, without changing the archive format. The service side of the same work (job
-completion and the Arrow passthrough) is in
+**Date:** 2026-10-27; rows 5-8 of §16.2 and their end-to-end run 2026-10-30. **Scope:** the
+per-archive search CPU of the reader on the Spider streaming-search path, without changing the
+archive format. The service side of the same work (job completion and the Arrow passthrough) is in
 [streaming-search-integration-with-spider.md](streaming-search-integration-with-spider.md) §10,
 and the end-to-end benchmark is in [prototyping-and-benchmark.md](prototyping-and-benchmark.md)
 Part 4.
@@ -4160,7 +4160,11 @@ benchmark queries byte-identical, and every divergence in §10 and Part 1 §8.3 
 | 8 | Streamed filter rows: when the last needed column of #7 holds one value per row, the decode stops at its first row and decodes its rows 4 windows at a time just before the scan evaluates them, reloading the table with them, so the filter reads them from the core's cache instead of from memory | Format, I/O, table and execution (`clp-s-format`, `clp-s-io`, `clp-s-table`, `clp-s-exec`) | Arrow, ms per archive at 16 concurrent unpinned copies: lab2 49.4 → 48.0 (0.97x), labzero 46.6 → 45.1 (0.97x); single copy: lab2 1.00x, labzero 1.00-1.01x (the reloads cost about what the cached reads save); lab4 and HDFS q2 within noise at both (they never stream) |
 
 Cumulative over rows 1-4, with Arrow output: HDFS q2 0.96x and q3alt 0.97x, lab2 0.53x, lab4 and
-lab5 about 0.80x.
+lab5 about 0.80x. Over rows 5-8 with their review fixes, Arrow, ms per archive: lab2 82.2 → 48.7
+(0.59x) and labzero 84.8 → 49.1 (0.58x) at 16 concurrent unpinned copies; single copy labzero
+0.92x, lab2 0.99x, HDFS q2 1.01x and lab4 1.02x. lab4's 1-2% repeats across reruns without a
+found cause (code layout is likely, but WSL2 has no hardware counters to confirm it), and it does
+not show end to end (§16.5).
 
 #### 16.3 Measured and not kept
 
@@ -4184,13 +4188,20 @@ copies. Nearly all of the zstd work is the message column, which every text quer
 full, because a zstd frame cannot be entered in the middle. Cutting it needs a format change (Q16,
 Part 1 §6.5): per-column or seekable frames would let a query decode the logtype words (22% of the
 compressed input) and then only the variable blocks of candidate rows. Without one, the remaining
-levers are cache-resident decoding (§16.3) and more cores.
+levers are a cache-resident decode of the message column, which needs streaming evaluation
+(§16.3), and more cores.
+
+LAB lab2 and labzero now take about 29-31 ms per archive single-threaded and about 49 ms at 16
+concurrent copies, against 31-32 and 82-85 ms before rows 5-8. Most of it is still the zstd decode
+of the streams the `id` filter reads, now through the ring of #7; the filter itself takes about
+1.6 ms per archive single-threaded (`write_word_masks`, about 0.55 ns per row), so a faster
+integer key kernel is the next lever after the decode.
 
 #### 16.5 End-to-end effect
 
 Plain Arrow responses, 607 HDFS and 65 LAB archives, one archive per Spider task, median ms;
 *before* is the reader at the start of this work with the old service intervals, *after* is
-§16.2 rows 1-4 plus the service changes (rows 5-8 came later and are not included). Method,
+§16.2 rows 1-4 plus the service changes (rows 5-8 follow after the table). Method,
 Presto and the Celery reference are in [prototyping-and-benchmark.md](prototyping-and-benchmark.md)
 Part 4.
 
@@ -4211,6 +4222,21 @@ Part 4.
   drops only 1-3%, as §16.4 predicts.
 - The small queries gain from the service changes: their *before* times sit on the API server's
   100 ms job-status polling grid.
+
+Rows 5-8 (2026-10-30), *after* against the reader at the end of §16.2, interleaved in one session
+with the same method:
+
+| Query | 8 workers: after → rows 1-8 | 16 workers: after → rows 1-8 | Worker CPU-s at 16 |
+|---|---|---|---|
+| lab2 | 430 → 374 (1.15x) | 406 → 273 (1.49x) | 5.87 → 3.70 |
+| labzero (`id: 987654321` on LAB, no match) | 414 → 319 (1.30x) | 399 → 243 (1.65x) | 5.76 → 3.23 |
+
+- Every other query is within noise: each 95% interval includes 1.00. lab1 at 16 workers came out
+  0.87x because more of its runs fell into the slower of two modes 10 ms apart; 20 more runs per
+  arm measured 1.02x.
+- The gain is larger at 16 workers because rows 7-8 cut memory traffic, which is what the extra
+  workers contend for (§16.1). At 16, reading and filtering lab2's `id` column takes about 199 of
+  its 272 ms, against about 343 ms on *after*.
 
 ## Part 3. Search semantics (M0-M3)
 
