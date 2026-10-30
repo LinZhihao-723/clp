@@ -130,6 +130,19 @@ impl ColumnSet {
             .zip(self.words.iter().copied())
             .flat_map(|(base, remaining)| SetBits { base, remaining })
     }
+
+    /// # Returns
+    ///
+    /// The dictionaries the columns of the set read in `layout`.
+    #[must_use]
+    pub fn dictionary_needs(&self, layout: &TableLayout) -> DictionaryNeeds {
+        let columns = layout.columns();
+        self.iter()
+            .filter_map(|column| columns.get(column.get() as usize))
+            .fold(DictionaryNeeds::default(), |needs, spec| {
+                needs.union(spec.node_type.referenced_dictionaries())
+            })
+    }
 }
 
 /// Which columns a scan decodes: evaluation columns for every window, output columns only for
@@ -180,14 +193,9 @@ impl ColumnDemand {
     /// The dictionaries the demanded columns of `layout` read.
     #[must_use]
     pub fn dictionary_needs(&self, layout: &TableLayout) -> DictionaryNeeds {
-        let columns = layout.columns();
         self.evaluation
-            .iter()
-            .chain(self.output.iter())
-            .filter_map(|column| columns.get(column.get() as usize))
-            .fold(DictionaryNeeds::default(), |needs, spec| {
-                needs.union(spec.node_type.referenced_dictionaries())
-            })
+            .dictionary_needs(layout)
+            .union(self.output.dictionary_needs(layout))
     }
 }
 

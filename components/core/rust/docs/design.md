@@ -3787,8 +3787,9 @@ and with feature `s3` the module `clp_s_reader::s3` (`S3Source`, `S3Location`, `
 4. **Demand:** per candidate table, evaluation columns = the compiled filter's
    `required_columns()` (empty for `MatchAll`); output columns = `projection.output_columns(layout)`
    if JSON is needed, plus the record-timestamp column if timestamps are needed (always under
-   `LatestFirst`), plus the `log_event_idx` column if indices are needed. Dictionary needs = the
-   plan's filter needs ∪ every candidate demand's `dictionary_needs`; load them before decoding.
+   `LatestFirst`), plus the `log_event_idx` column if indices are needed. Load the plan's filter
+   needs ∪ the dictionary needs of every candidate's evaluation columns before decoding; load the
+   rest of every candidate demand's `dictionary_needs` once a window selects a row.
 5. **Read plan:** `index.plan_reads(candidates, needs)`; for each `StreamRead` in order: check the
    token, `budget.try_reserve(decoded_prefix_size)` (failure → `ResourceExhausted`),
    `pool.acquire`. If the scan reads only leading columns of the stream's last planned table

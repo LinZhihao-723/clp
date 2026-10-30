@@ -87,6 +87,9 @@ pub struct Scan {
     /// Whether the top-k winners were collected (they are delivered at most once).
     is_top_k_collected: bool,
 
+    /// The dictionaries the demanded columns read that may not be loaded yet.
+    dictionary_needs: DictionaryNeeds,
+
     scanner: TableScanner,
     decoder: StreamDecoder,
     scratch: EvaluationScratch,
@@ -192,7 +195,7 @@ impl Scan {
     /// Factory function.
     ///
     /// Plans `request` against `archive` (with `planner` if given, else with a planner of its
-    /// own), loads every dictionary the scan reads and plans the stream reads.
+    /// own), loads every dictionary the filters read and plans the stream reads.
     ///
     /// # Returns
     ///
@@ -233,6 +236,7 @@ impl Scan {
             has_current: false,
             gathered: None,
             is_top_k_collected: false,
+            dictionary_needs: DictionaryNeeds::default(),
             scanner: TableScanner::new(config.batch_num_rows),
             decoder: StreamDecoder::new().map_err(TableError::from)?,
             scratch: EvaluationScratch::default(),
@@ -254,10 +258,10 @@ impl Scan {
             Planned::Search(plan) => Some(plan),
         };
 
-        let mut dictionary_needs = DictionaryNeeds::default();
+        let mut evaluation_dictionary_needs = DictionaryNeeds::default();
         let tables: Vec<(TableOrdinal, Option<usize>)> = if let Some(plan) = &plan {
             scan.projection = plan.projection().clone();
-            dictionary_needs = plan.filter_dictionary_needs();
+            evaluation_dictionary_needs = plan.filter_dictionary_needs();
             plan.tables()
                 .iter()
                 .enumerate()
@@ -279,7 +283,9 @@ impl Scan {
                 .zip(plan_table)
                 .map(|(plan, index)| (plan, &plan.tables()[index].filter));
             let candidate = Candidate::compile(&scan, ordinal, filter)?;
-            dictionary_needs = dictionary_needs.union(candidate.dictionary_needs);
+            evaluation_dictionary_needs =
+                evaluation_dictionary_needs.union(candidate.evaluation_dictionary_needs);
+            scan.dictionary_needs = scan.dictionary_needs.union(candidate.dictionary_needs);
             table_set.insert(ordinal);
             scan.candidates.push(candidate);
         }
@@ -288,12 +294,15 @@ impl Scan {
         if scan.candidates.is_empty() {
             return Ok(scan);
         }
-        scan.load_dictionaries(dictionary_needs)?;
+        scan.load_dictionaries(evaluation_dictionary_needs)?;
         scan.reads = scan
             .archive
             .storage()
             .index()
-            .plan_reads(&table_set, dictionary_needs)
+            .plan_reads(
+                &table_set,
+                evaluation_dictionary_needs.union(scan.dictionary_needs),
+            )
             .streams
             .into_iter();
         Ok(scan)
@@ -643,6 +652,7 @@ impl Scan {
     /// * Forwards [`CompiledTableFilter::evaluate`]'s return values on failure.
     /// * Forwards [`Self::load_table_tail`]'s return values on failure.
     /// * Forwards [`TableScanner::finish_window`]'s return values on failure.
+    /// * Forwards [`Self::load_dictionaries`]'s return values on failure.
     fn open_window(&mut self) -> Result<bool, ReadError> {
         loop {
             let Some(table) = &mut self.table else {
@@ -679,6 +689,8 @@ impl Scan {
                 .batch(&table.state)
                 .selection()
                 .extend_indices(&mut self.buffers.selected_rows);
+            self.load_dictionaries(self.dictionary_needs)?;
+            self.dictionary_needs = DictionaryNeeds::default();
             self.next_selected = 0;
             self.is_window_active = true;
             return Ok(true);
@@ -994,6 +1006,7 @@ struct Candidate {
     filter: Option<CompiledTableFilter>,
 
     demand: Arc<ColumnDemand>,
+    evaluation_dictionary_needs: DictionaryNeeds,
     dictionary_needs: DictionaryNeeds,
 
     /// The number of leading columns that hold every column the filter reads.
@@ -1063,12 +1076,12 @@ impl Candidate {
             demanded.insert(column);
         }
         let demand = ColumnDemand::new(evaluation, output);
-        let dictionary_needs = demand.dictionary_needs(&layout);
         Ok(Self {
             ordinal,
             filter,
+            evaluation_dictionary_needs: demand.evaluation().dictionary_needs(&layout),
+            dictionary_needs: demand.dictionary_needs(&layout),
             demand: Arc::new(demand),
-            dictionary_needs,
             num_evaluation_columns,
             num_demanded_columns: num_leading_columns(&demanded),
             num_columns: layout.columns().len(),
@@ -1197,4 +1210,67 @@ struct BatchBuffers {
     timestamps_ns: Vec<Option<i64>>,
     log_event_indices: Vec<Option<i64>>,
     json: JsonRecordBuffer,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use clp_s_query::Query;
+    use clp_s_query::QueryOptions;
+    use clp_s_resources::CancellationToken;
+
+    use crate::Archive;
+    use crate::ArchiveId;
+    use crate::ArchiveLocation;
+    use crate::OutputRequirements;
+    use crate::ReaderContext;
+    use crate::ResultOrder;
+    use crate::ScanRequest;
+
+    #[test]
+    fn scans_load_the_output_dictionaries_only_once_a_row_is_selected() -> anyhow::Result<()> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/archives/logs.ts.clps");
+        let context = ReaderContext::builder().build()?;
+        let top_k = ResultOrder::LatestFirst {
+            limit: NonZeroU32::new(10).expect("the limit is non-zero"),
+        };
+        for order in [ResultOrder::Scan, top_k] {
+            for (kql, num_expected_records) in [("seq: -1", 0), ("seq: 1", 1)] {
+                let archive = Archive::open(
+                    Arc::clone(&context),
+                    ArchiveId::from("logs.ts.clps"),
+                    ArchiveLocation::File(path.clone()),
+                )?;
+                let request = ScanRequest::builder()
+                    .query(Query::from_kql(kql, &QueryOptions::default())?)
+                    .outputs(OutputRequirements::json())
+                    .order(order)
+                    .build()?;
+                let mut scan = archive.scan(Arc::new(request), CancellationToken::new())?;
+                let mut num_records = 0;
+                while let Some(batch) = scan.next_batch()? {
+                    num_records += batch.num_records();
+                }
+                assert_eq!(num_records, num_expected_records, "{kql} {order:?}");
+                assert!(0 < scan.stats().num_rows_scanned, "{kql} {order:?}");
+                let dictionaries = archive.storage().dictionaries();
+                let is_loaded = 0 < num_expected_records;
+                assert_eq!(
+                    dictionaries.variable.get().is_some(),
+                    is_loaded,
+                    "{kql} {order:?}"
+                );
+                assert_eq!(
+                    dictionaries.logtype.get().is_some(),
+                    is_loaded,
+                    "{kql} {order:?}"
+                );
+            }
+        }
+        Ok(())
+    }
 }
