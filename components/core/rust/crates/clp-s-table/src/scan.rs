@@ -135,6 +135,14 @@ impl TableScanner {
         }
     }
 
+    /// # Returns
+    ///
+    /// The maximum number of rows of a window.
+    #[must_use]
+    pub const fn batch_num_rows(&self) -> NonZeroU32 {
+        self.batch_num_rows
+    }
+
     /// Starts a scan over every row of `table` that decodes only the columns of `demand`, plus
     /// the table's `log_event_idx` column for windows with a selected row (record ids read it).
     ///

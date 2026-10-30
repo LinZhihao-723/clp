@@ -681,8 +681,13 @@ impl ColumnData {
             | ColumnEncoding::DeltaInt64
             | ColumnEncoding::Float64
             | ColumnEncoding::DictionaryFloat
-            | ColumnEncoding::VariableString => Self::Values(cursor.take(num_rows, 8)?),
-            ColumnEncoding::Boolean => Self::Values(cursor.take(num_rows, 1)?),
+            | ColumnEncoding::VariableString
+            | ColumnEncoding::Boolean => {
+                let value_size = encoding
+                    .value_size()
+                    .expect("the encoding holds one value per row back to back");
+                Self::Values(cursor.take(num_rows, value_size)?)
+            }
             ColumnEncoding::FormattedFloat64 => Self::FormattedFloat {
                 values: cursor.take(num_rows, 8)?,
                 formats: cursor.take(num_rows, 2)?,

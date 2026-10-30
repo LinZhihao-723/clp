@@ -88,8 +88,9 @@ pub struct Scan {
     /// Whether the top-k winners were collected (they are delivered at most once).
     is_top_k_collected: bool,
 
-    /// The dictionaries the demanded columns read that may not be loaded yet.
-    dictionary_needs: DictionaryNeeds,
+    /// The dictionaries the demanded columns read that may not be loaded yet, loaded once a window
+    /// has a selected row.
+    pending_dictionary_needs: DictionaryNeeds,
 
     scanner: TableScanner,
     decoder: StreamDecoder,
@@ -237,7 +238,7 @@ impl Scan {
             has_current: false,
             gathered: None,
             is_top_k_collected: false,
-            dictionary_needs: DictionaryNeeds::default(),
+            pending_dictionary_needs: DictionaryNeeds::default(),
             scanner: TableScanner::new(config.batch_num_rows),
             decoder: StreamDecoder::new().map_err(TableError::from)?,
             scratch: EvaluationScratch::default(),
@@ -286,7 +287,9 @@ impl Scan {
             let candidate = Candidate::compile(&scan, ordinal, filter)?;
             evaluation_dictionary_needs =
                 evaluation_dictionary_needs.union(candidate.evaluation_dictionary_needs);
-            scan.dictionary_needs = scan.dictionary_needs.union(candidate.dictionary_needs);
+            scan.pending_dictionary_needs = scan
+                .pending_dictionary_needs
+                .union(candidate.dictionary_needs);
             table_set.insert(ordinal);
             scan.candidates.push(candidate);
         }
@@ -302,7 +305,7 @@ impl Scan {
             .index()
             .plan_reads(
                 &table_set,
-                evaluation_dictionary_needs.union(scan.dictionary_needs),
+                evaluation_dictionary_needs.union(scan.pending_dictionary_needs),
             )
             .streams
             .into_iter();
@@ -693,14 +696,19 @@ impl Scan {
             if 0 == num_selected {
                 continue;
             }
+            self.load_dictionaries(self.pending_dictionary_needs)?;
+            self.pending_dictionary_needs = DictionaryNeeds::default();
+            let Some(table) = &self.table else {
+                return Err(ReadError::Internal(
+                    "the table being scanned is missing".into(),
+                ));
+            };
             self.stats.num_records_selected += u64::from(num_selected);
             self.buffers.selected_rows.clear();
             self.scanner
                 .batch(&table.state)
                 .selection()
                 .extend_indices(&mut self.buffers.selected_rows);
-            self.load_dictionaries(self.dictionary_needs)?;
-            self.dictionary_needs = DictionaryNeeds::default();
             self.next_selected = 0;
             self.is_window_active = true;
             return Ok(true);
@@ -957,10 +965,8 @@ impl Scan {
         let num_rows = state
             .next_row()
             .saturating_add(
-                self.archive
-                    .context()
-                    .config()
-                    .batch_num_rows
+                self.scanner
+                    .batch_num_rows()
                     .get()
                     .saturating_mul(NUM_STREAMED_WINDOWS),
             )
@@ -1211,13 +1217,7 @@ impl Candidate {
         {
             output.insert(column);
         }
-        let num_leading_columns = |columns: &ColumnSet| {
-            columns
-                .iter()
-                .last()
-                .map_or(0, |column| column.get() as usize + 1)
-        };
-        let num_evaluation_columns = num_leading_columns(&evaluation);
+        let num_evaluation_columns = evaluation.num_leading_columns();
         let mut demanded = output.clone();
         demanded.union_with(&evaluation);
         if let Some(column) = layout.log_event_idx_column() {
@@ -1231,7 +1231,7 @@ impl Candidate {
             dictionary_needs: demand.dictionary_needs(&layout),
             demand: Arc::new(demand),
             num_evaluation_columns,
-            num_demanded_columns: num_leading_columns(&demanded),
+            num_demanded_columns: demanded.num_leading_columns(),
             demanded,
             num_columns: layout.columns().len(),
         })
@@ -1396,11 +1396,9 @@ impl RetainedColumns {
         layout: &TableLayout,
         columns: &ColumnSet,
     ) -> Result<Option<Self>, ReadError> {
-        let num_columns = columns
-            .iter()
-            .last()
-            .map_or(0, |column| column.get() as usize + 1);
-        let Some(column_ranges) = layout.leading_column_ranges(info, num_columns)? else {
+        let Some(column_ranges) =
+            layout.leading_column_ranges(info, columns.num_leading_columns())?
+        else {
             return Ok(None);
         };
         let table_begin = info.stream_offset;

@@ -724,6 +724,8 @@ impl DerefMut for ReadChunk {
 impl Drop for ReadChunk {
     fn drop(&mut self) {
         let bytes = std::mem::take(&mut self.bytes);
+        // The thread's spare is gone only while its thread-locals are destroyed, and then the
+        // bytes are dropped instead.
         let _ = SPARE_READ_CHUNK.try_with(|spare| {
             let mut spare = spare.borrow_mut();
             if spare.len() < bytes.len() {
