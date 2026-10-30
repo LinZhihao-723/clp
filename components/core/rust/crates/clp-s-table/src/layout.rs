@@ -1,6 +1,7 @@
 //! Compiled table layouts and record shapes.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use clp_s_format::ArchiveIndex;
 use clp_s_format::NodeId;
@@ -141,6 +142,41 @@ impl TableLayout {
             info.uncompressed_size,
             info.ordinal,
         )
+    }
+
+    /// Locates the leading `num_columns` columns of the ERT `info` of this layout without its
+    /// bytes.
+    ///
+    /// # Returns
+    ///
+    /// On success, the byte range of each column inside the ERT, or `None` if one of them is an
+    /// encoded-text column, whose size is stored in the ERT.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// * [`TableError::ColumnTiling`] if the columns overrun the ERT.
+    pub fn leading_column_ranges(
+        &self,
+        info: &TableInfo,
+        num_columns: usize,
+    ) -> Result<Option<Vec<Range<u64>>>, TableError> {
+        let mut ranges = Vec::with_capacity(num_columns);
+        let mut position: u64 = 0;
+        for spec in self.columns.iter().take(num_columns) {
+            let Some(row_size) = spec.encoding.row_size() else {
+                return Ok(None);
+            };
+            let end = u64::from(info.num_rows)
+                .checked_mul(row_size)
+                .and_then(|size| position.checked_add(size))
+                .filter(|end| *end <= info.uncompressed_size)
+                .ok_or(TableError::ColumnTiling(info.ordinal))?;
+            ranges.push(position..end);
+            position = end;
+        }
+        Ok(Some(ranges))
     }
 
     /// Builds the shape of the records of this layout rendered under `projection`: like

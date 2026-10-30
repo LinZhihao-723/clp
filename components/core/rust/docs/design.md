@@ -3583,12 +3583,17 @@ Format facts to port exactly (C++ references in brackets):
 - **Streams:** `StreamDecoder::decode_resident` decodes a fetched frame in one call.
   `StreamDecoder::begin` starts a `StreamDecodeSession` that decodes into one pooled buffer in
   steps: `decode_until(decoder, chunk, target_size)` feeds the next compressed bytes until the
-  first `target_size` decoded bytes are available (it may run past an intermediate target by up to
-  one zstd block; the planned prefix of a whole stream also waits for the end of the frame), and
-  `push_chunk` feeds a chunk towards the whole planned prefix. `share()` freezes the buffer and
+  first `target_size` bytes of the stream are decoded (it may run past an intermediate target by
+  up to one zstd block; the planned prefix of a whole stream also waits for the end of the frame),
+  and `push_chunk` feeds a chunk towards the whole planned prefix. `share()` freezes the buffer and
   lends the bytes decoded so far out as `SharedBytes`; `try_reclaim()` takes the buffer back once
   every slice is dropped, so the same zstd session continues in place; `finish()` checks that
-  exactly `read.decoded_prefix_size` bytes were decoded. The frame must fill its range exactly
+  exactly `read.decoded_prefix_size` bytes were decoded. `StreamDecoder::begin_retaining(read,
+  ranges, buffer)` starts a session that keeps only the decoded bytes of the sorted, disjoint
+  stream `ranges`, back to back in a buffer sized to them: zstd writes those bytes straight into
+  the buffer and every other byte into a 256 KiB ring of the decoder, which stays in the core's L2
+  cache, so the bytes dropped are never written to memory. It stops exactly at every target, and
+  `decoded_size()` counts every decoded byte, kept or not. The frame must fill its range exactly
   (`ZSTD_findFrameCompressedSize`). `TableBytes::new` slices a whole table out of a decoded
   stream; `TableBytes::new_prefix` slices the leading bytes of a table out of a decoded prefix
   that may end inside it. `decode_section` sizes by `ZSTD_decompressBound` under
@@ -3650,9 +3655,13 @@ Format facts to port exactly (C++ references in brackets):
   the table it loads and checks the leading columns that lie wholly inside the prefix;
   `loaded_columns()` returns them, and `Table::load_after(tables, bytes, loaded)` loads the same
   table from more of its bytes without checking those columns again.
+  `Table::load_columns(tables, bytes, columns)` loads and checks only `columns`, from bytes that
+  hold them back to back instead of the table's bytes; the other columns are not loaded.
   `TableLayout::leading_columns_size(info, prefix, num_columns)` measures the leading columns from
   decoded leading bytes: `LeadingColumnsSize::Known(end)`, or `AtLeast(end)` when the prefix ends
   before the variable count of an encoded-text column it must read.
+  `TableLayout::leading_column_ranges(info, num_columns)` locates the leading columns without any
+  bytes when none of them is an encoded-text column.
 - Scanning with owned state: `TableScanner::new(batch_num_rows)`; `start(Arc<Table>,
   Arc<ColumnDemand>) -> TableScanState`; `next_window(&mut state) -> Option<WindowParts>` decodes
   the evaluation columns of at most `batch_num_rows` rows and returns an **empty** selection;
@@ -3796,20 +3805,25 @@ and with feature `s3` the module `clp_s_reader::s3` (`S3Source`, `S3Location`, `
    (its filter columns when it has a filter and other demanded columns follow them, else all of
    its demanded columns), `storage.begin_stream` and `decode_stream_to` decode the stream only
    through the end of those columns, measured with `leading_columns_size` as the bytes are
-   decoded, and the driver keeps the `StreamReader` and shares its decoded prefix. Otherwise
-   `storage.read_stream` (D4) decodes the whole planned prefix. Release a stream (drop its bytes
-   and reader) before reading the next.
+   decoded, and the driver keeps the `StreamReader` and shares its decoded prefix. When none of
+   those leading columns is an encoded-text column and the needed ones among them take less than
+   half of their bytes, `storage.begin_retaining_stream` keeps only the tables before the last
+   one and the needed columns of the last one (located with `leading_column_ranges`), and the
+   reservation covers only those bytes. Otherwise `storage.read_stream` (D4) decodes the whole
+   planned prefix. Release a stream (drop its bytes and reader) before reading the next.
 6. **Tables:** per needed table of the stream, in directory order: check the token,
    `TableBytes::new` (`TableBytes::new_prefix` for a stream decoded through leading columns) +
-   `Table::load`, `scanner.start`. The last table of such a stream starts with its output
-   deferred.
+   `Table::load` (`Table::load_columns` for the last table of a stream that keeps only its needed
+   columns), `scanner.start`. The last table of such a stream starts with its output deferred.
 7. **Windows:** loop `next_window`: check the token; `MatchAll` → `select_all`, else
    `filter.evaluate`. If the table's output is deferred and the window selects a row, decode the
    tail of the table: suspend the scan, drop the stream's shared bytes, and `try_reclaim` the
    decode buffer to continue the same zstd session in place through the end of the demanded
-   columns; if a table of the stream is still held elsewhere, so the bytes are still shared,
-   `restart` the decode from the start of the frame into a newly reserved buffer instead. Then
-   `Table::load_after` and `TableScanner::resume` at the same window. Then `finish_window`; skip
+   columns; if a table of the stream is still held elsewhere, so the bytes are still shared, or
+   if the decode kept only the needed columns, `restart` the decode from the start of the frame
+   into a newly reserved buffer of the whole planned prefix instead. Then `Table::load_after`
+   (`Table::load` after a decode that kept only the needed columns) and `TableScanner::resume` at
+   the same window. Then `finish_window`; skip
    windows with no selected row; otherwise
    `extend_indices`, gather record ids / timestamps / indices for the selected rows, render JSON
    with the bound template if needed (splitting a window into several batches once the buffer
@@ -4103,7 +4117,8 @@ about 268 MB decoded each, in 12 streams):
 #### 16.2 Optimizations kept
 
 Effects are single-threaded A/B runs against the previous change (interleaved rounds on one pinned
-CPU, median of the per-round sums over the archive list). Every change keeps the outputs of the ten
+CPU, median of the per-round sums over the archive list), unless a row names its concurrent
+copies. Every change keeps the outputs of the ten
 benchmark queries byte-identical, and every divergence in §10 and Part 1 §8.3 unchanged.
 
 | # | Change | Layer (crate) | Measured effect |
@@ -4112,6 +4127,7 @@ benchmark queries byte-identical, and every divergence in §10 and Part 1 §8.3 
 | 2 | `TextPattern::matches` matches prefix and suffix globs (`log_release*`) without splitting the pattern into segments | Query (`clp-s-query`) | lab4 0.97x on top of #1; others within noise |
 | 3 | An encoded-text probe first selects its candidate rows in one pass over the logtype words, against a bitset of the matching logtype ids offset by the smallest one, and then checks only those rows' variables | Search (`clp-s-search` filter kernel) | q1 0.97x, q2 0.96x, q3 0.96x, q3alt 0.97x; the kernel drops from 7.9% to about 3.4% of q2's samples |
 | 4 | Filter-first lazy table-tail decode: the last planned table of a stream is decoded only through its filter columns, and the rest of the table only once a window selects a row and the output needs it (§7.2 steps 5-7) | I/O, table and execution (`clp-s-io`, `clp-s-table`, `clp-s-exec`) | lab2 0.53x (count and Arrow), decoded bytes 17.1 → 9.1 GB, compressed input 297.6 → 250.6 MB; lab2 at 8 concurrent copies 88.8 → 43.5 ms per archive; lab4 0.96-1.00x and lab5 0.93x (Arrow); HDFS Arrow within +0.6% (noise); HDFS count mode 0.86-0.91x, because counts skip the timestamp column |
+| 5 | Retain-only filter-first decode: if the leading columns of #4 are all fixed-width and the needed ones take less than half of their bytes, the decode keeps only the tables before the last one and those columns, back to back in a buffer sized to them, and decodes every other byte into a 256 KiB ring that stays in the L2 cache; a selected row restarts the decode from the start of the frame | Format, I/O, table and execution (`clp-s-format`, `clp-s-io`, `clp-s-table`, `clp-s-exec`) | Arrow, ms per archive at 16 concurrent unpinned copies: lab2 83.2 → 50.0 (0.60x), labzero (`id: 987654321`) 78.5 → 47.9 (0.61x); single copy: labzero 0.96x, lab2 1.01x (most archives restart one 3.6-8.1 MB stream for their hits); lab4 and HDFS q2 within noise at both |
 
 Cumulative, with Arrow output: HDFS q2 0.96x and q3alt 0.97x, lab2 0.53x, lab4 and lab5 about
 0.80x.
@@ -4122,7 +4138,7 @@ Cumulative, with Arrow output: HDFS q2 0.96x and q3alt 0.97x, lab2 0.53x, lab4 a
 |---|---|---|
 | `mmap` of local archives instead of `pread` copies (prototyped through `ArchiveLocation::Memory`) | q2 0.983x, system time 1.95 → 1.09 ms per archive; lab2 1.00x | Missed its gate (≤ 0.97x, ≤ 0.8 ms of system time); a truncated file would raise SIGBUS. D5 stands |
 | A cheaper eager variable-offset check in `Table::load` (vectorized `check_variable_offsets`) | 1.010-1.015x (slower) | The pass is memory-bound; dropping it would save at most about 0.4 ms per archive and would report corrupt offsets late, so it stays eager |
-| Cache-resident streaming decode through a small ring instead of the whole stream | Decode only: equal single-threaded; at 8 copies +9% instead of +37% contention, at 16 1.58x instead of 2.44x | It needs streaming evaluation over column-major tables (the output's timestamp column follows the message column). Gate before building it: a prototype with q2 at 8 copies ≤ 1.12x its single-copy time and single-copy ≤ 1.03x; not built |
+| Cache-resident streaming decode through a small ring instead of the whole stream | Decode only: equal single-threaded; at 8 copies +9% instead of +37% contention, at 16 1.58x instead of 2.44x | Kept as #5 for filter columns that are fixed-width and a minority of the leading columns. For a filter that reads most of the stream (HDFS's message column) it needs streaming evaluation over column-major tables (the output's timestamp column follows the message column). Gate before building that: a prototype with q2 at 8 copies ≤ 1.12x its single-copy time and single-copy ≤ 1.03x; not built |
 | Inlined `ByteReader` reads | lab4 0.993x | Within noise |
 | Transparent huge pages for decode buffers | No gain under contention | — |
 | Several archives per Spider task | Saves about 1.3 ms of worker CPU per task saved; end to end up to 4% on q1 and lab2 at 8 workers, nothing at 16 | Not adopted: each query task searches one archive, and its task index stays the archive's position ([streaming-search-integration-with-spider.md](streaming-search-integration-with-spider.md) §10) |

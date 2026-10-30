@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::ops::Deref;
 use std::ops::DerefMut;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
@@ -241,10 +242,7 @@ impl ArchiveStorage {
     ///
     /// Returns an error if:
     ///
-    /// * [`StorageError::Cancelled`] if `options.cancellation_token` is cancelled.
-    /// * [`StorageError::Format`] if the stream exceeds [`ReaderLimits::max_packed_stream_size`].
-    /// * Forwards [`fetch`]'s return values on failure.
-    /// * Forwards [`ReadChunk::take`]'s return values on failure.
+    /// * Forwards [`Self::stream_input`]'s return values on failure.
     /// * Forwards [`StreamDecoder::begin`]'s return values on failure.
     pub fn begin_stream(
         &self,
@@ -253,36 +251,39 @@ impl ArchiveStorage {
         buffer: PooledBuffer,
         options: &StreamReadOptions,
     ) -> Result<StreamReader, StorageError> {
-        self.check_stream_read(read, options)?;
-        let range = read.stream.compressed_range;
-        let capabilities = self.source.capabilities();
-        let input = if capabilities.is_resident || capabilities.is_remote {
-            StreamInput::Frame {
-                frame: fetch(
-                    &self.source,
-                    range,
-                    &options.cancellation_token,
-                    &self.num_bytes_read,
-                )?,
-                position: 0,
-            }
-        } else {
-            StreamInput::Chunks {
-                chunk: ReadChunk::take(options.chunk_size.clamp(1, range.len().max(1)))?,
-                pending: 0..0,
-                next_offset: range.begin,
-            }
-        };
-        Ok(StreamReader {
-            read: StreamRead {
-                stream: read.stream,
-                decoded_prefix_size: read.decoded_prefix_size,
-                tables: Vec::new(),
-            },
-            input,
-            session: decoder.begin(read, buffer)?,
-            num_decoded_bytes: 0,
-        })
+        let input = self.stream_input(read, options)?;
+        Ok(StreamReader::new(read, input, decoder.begin(read, buffer)?))
+    }
+
+    /// Starts a stepwise decode of one planned stream like [`Self::begin_stream`] that keeps only
+    /// the decoded bytes of the stream ranges `retained`, back to back in `buffer`.
+    ///
+    /// # Returns
+    ///
+    /// The reader on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// * Forwards [`Self::stream_input`]'s return values on failure.
+    /// * Forwards [`StreamDecoder::begin_retaining`]'s return values on failure.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the ranges of `retained` are not sorted and disjoint, or extend past the planned
+    /// prefix.
+    pub fn begin_retaining_stream(
+        &self,
+        read: &StreamRead,
+        retained: &[Range<u64>],
+        decoder: &mut StreamDecoder,
+        buffer: PooledBuffer,
+        options: &StreamReadOptions,
+    ) -> Result<StreamReader, StorageError> {
+        let input = self.stream_input(read, options)?;
+        let session = decoder.begin_retaining(read, retained, buffer)?;
+        Ok(StreamReader::new(read, input, session))
     }
 
     /// Advances `reader` until the first `target_size` bytes of its stream are decoded (for the
@@ -311,7 +312,7 @@ impl ArchiveStorage {
     ) -> Result<(), StorageError> {
         let token = &options.cancellation_token;
         let range = reader.read.stream.compressed_range;
-        let decoded_size_before = reader.session.decoded().len();
+        let decoded_size_before = reader.session.decoded_size();
         let StreamReader { input, session, .. } = reader;
         while !session.has_decoded(target_size) {
             token.check().map_err(|_| StorageError::Cancelled)?;
@@ -359,14 +360,14 @@ impl ArchiveStorage {
                 break;
             }
         }
-        let decoded_size = session.decoded().len();
-        reader.num_decoded_bytes += decoded_size.saturating_sub(decoded_size_before) as u64;
+        let decoded_size = session.decoded_size();
+        reader.num_decoded_bytes += decoded_size.saturating_sub(decoded_size_before);
         if !reader.session.has_decoded(target_size) {
             return Err(FormatError::Corrupt {
                 location: FormatLocation::PackedStream(reader.read.stream.id),
                 reason: Box::new(CorruptionReason::DecodedSizeMismatch {
                     expected_size: target_size,
-                    actual_size: decoded_size as u64,
+                    actual_size: decoded_size,
                 }),
             }
             .into());
@@ -380,6 +381,47 @@ impl ArchiveStorage {
     #[must_use]
     pub fn num_bytes_read(&self) -> u64 {
         self.num_bytes_read.load(Ordering::Relaxed)
+    }
+
+    /// Prepares the compressed input of a stepwise decode of `read`: the whole frame from a
+    /// resident or remote source, else a chunk to read a local file into.
+    ///
+    /// # Returns
+    ///
+    /// The input on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// * Forwards [`Self::check_stream_read`]'s return values on failure.
+    /// * Forwards [`fetch`]'s return values on failure.
+    /// * Forwards [`ReadChunk::take`]'s return values on failure.
+    fn stream_input(
+        &self,
+        read: &StreamRead,
+        options: &StreamReadOptions,
+    ) -> Result<StreamInput, StorageError> {
+        self.check_stream_read(read, options)?;
+        let range = read.stream.compressed_range;
+        let capabilities = self.source.capabilities();
+        Ok(if capabilities.is_resident || capabilities.is_remote {
+            StreamInput::Frame {
+                frame: fetch(
+                    &self.source,
+                    range,
+                    &options.cancellation_token,
+                    &self.num_bytes_read,
+                )?,
+                position: 0,
+            }
+        } else {
+            StreamInput::Chunks {
+                chunk: ReadChunk::take(options.chunk_size.clamp(1, range.len().max(1)))?,
+                pending: 0..0,
+                next_offset: range.begin,
+            }
+        })
     }
 
     /// Checks that `read` may be decoded under the reader limits and the cancellation token.
@@ -478,7 +520,9 @@ pub struct StreamReader {
 impl StreamReader {
     /// # Returns
     ///
-    /// The bytes of the stream decoded so far.
+    /// The bytes of the stream decoded so far; for a reader begun by
+    /// [`ArchiveStorage::begin_retaining_stream`], the bytes of the retained ranges decoded so far,
+    /// back to back.
     #[must_use]
     pub fn decoded(&self) -> &[u8] {
         self.session.decoded()
@@ -511,8 +555,8 @@ impl StreamReader {
         self.session.try_reclaim()
     }
 
-    /// Restarts the decode from the beginning of the frame into `buffer`, leaving the current
-    /// buffer to whoever still shares it.
+    /// Restarts the decode from the beginning of the frame into `buffer`, keeping every decoded
+    /// byte, and leaves the current buffer to whoever still shares it.
     ///
     /// # Errors
     ///
@@ -552,6 +596,24 @@ impl StreamReader {
     /// * Forwards [`StreamDecodeSession::finish`]'s return values on failure.
     pub fn finish(self) -> Result<SharedBytes, StorageError> {
         Ok(self.session.finish()?)
+    }
+
+    /// Factory function.
+    ///
+    /// # Returns
+    ///
+    /// A reader of `read` from `input` through `session`.
+    const fn new(read: &StreamRead, input: StreamInput, session: StreamDecodeSession) -> Self {
+        Self {
+            read: StreamRead {
+                stream: read.stream,
+                decoded_prefix_size: read.decoded_prefix_size,
+                tables: Vec::new(),
+            },
+            input,
+            session,
+            num_decoded_bytes: 0,
+        }
     }
 }
 

@@ -31,6 +31,7 @@ use clp_s_search::TerminationStage;
 use clp_s_table::ColumnDemand;
 use clp_s_table::ColumnSet;
 use clp_s_table::LeadingColumnsSize;
+use clp_s_table::LoadedColumns;
 use clp_s_table::RecordId;
 use clp_s_table::ResolvedProjection;
 use clp_s_table::Table;
@@ -712,8 +713,9 @@ impl Scan {
     /// * [`ReadError::Internal`] if the table is missing from the directory.
     /// * Forwards [`TableBytes::new`]'s return values on failure.
     /// * Forwards [`TableBytes::new_prefix`]'s return values on failure.
-    /// * Forwards [`Self::candidate_index`]'s return values on failure.
+    /// * Forwards [`Table::load_columns`]'s return values on failure.
     /// * Forwards [`Table::load`]'s return values on failure.
+    /// * Forwards [`Self::candidate_index`]'s return values on failure.
     /// * Forwards [`clp_s_json::RenderContext::template`]'s return values on failure.
     fn open_table(&mut self) -> Result<bool, ReadError> {
         let Some(stream) = &mut self.stream else {
@@ -735,8 +737,14 @@ impl Scan {
             TableBytes::new(&stream.bytes, info)
         }
         .map_err(TableError::from)?;
+        let table = match &stream.retained_columns {
+            Some(columns) if stream.tables.as_slice().is_empty() => {
+                Table::load_columns(Arc::clone(tables), bytes, columns)?
+            }
+            _ => Table::load(Arc::clone(tables), bytes)?,
+        };
+        let table = Arc::new(table);
         let candidate = self.candidate_index(ordinal)?;
-        let table = Arc::new(Table::load(Arc::clone(tables), bytes)?);
         let template = if self.request.outputs().is_json_needed {
             Some(self.archive.render_context().template(
                 ordinal,
@@ -783,7 +791,12 @@ impl Scan {
         };
         self.cancellation_token.check()?;
         let leading_columns = self.leading_columns_to_decode(&read)?;
-        let buffer = self.acquire_stream_buffer(read.decoded_prefix_size)?;
+        let retained = leading_columns
+            .as_ref()
+            .and_then(|leading_columns| leading_columns.retained.as_ref());
+        let buffer = self.acquire_stream_buffer(
+            retained.map_or(read.decoded_prefix_size, |retained| retained.size),
+        )?;
         let options = self.stream_read_options();
         let storage = self.archive.storage();
         let num_bytes_read_before = storage.num_bytes_read();
@@ -809,12 +822,15 @@ impl Scan {
             tables: read.tables.into_iter(),
             decoded_prefix_size: read.decoded_prefix_size,
             reader,
+            retained_columns: leading_columns
+                .and_then(|leading_columns| leading_columns.retained)
+                .map(|retained| retained.columns),
         });
         Ok(true)
     }
 
-    /// Decodes the rest of the current table, which was loaded from a prefix of its bytes without
-    /// some output columns, and resumes its scan at the current window.
+    /// Decodes the rest of the current table, which was loaded from a prefix of its bytes or from
+    /// its filter columns without some output columns, and resumes its scan at the current window.
     ///
     /// # Errors
     ///
@@ -836,22 +852,26 @@ impl Scan {
             template,
         } = self.table.take().ok_or_else(missing)?;
         let info = *state.table().info();
-        let loaded_columns = state.table().loaded_columns();
+        let mut loaded_columns = state.table().loaded_columns();
         let suspended = state.suspend();
-        let (mut reader, decoded_prefix_size) = {
+        let (mut reader, decoded_prefix_size, is_retained) = {
             let stream = self.stream.as_mut().ok_or_else(missing)?;
             stream.bytes = SharedBytes::new();
             (
                 stream.reader.take().ok_or_else(missing)?,
                 stream.decoded_prefix_size,
+                stream.retained_columns.take().is_some(),
             )
         };
         let tables = Arc::clone(self.archive.archive_tables());
         let layout = tables.layout(info.ordinal)?;
         let num_decoded_bytes_before = reader.num_decoded_bytes();
-        if !reader.try_reclaim() {
+        if is_retained || !reader.try_reclaim() {
             let buffer = self.acquire_stream_buffer(decoded_prefix_size)?;
             reader.restart(&mut self.decoder, buffer)?;
+        }
+        if is_retained {
+            loaded_columns = LoadedColumns::default();
         }
         let options = self.stream_read_options();
         let storage = self.archive.storage();
@@ -860,6 +880,7 @@ impl Scan {
             info,
             layout,
             num_columns: self.candidates[candidate].num_demanded_columns,
+            retained: None,
         };
         let result = leading_columns.decode(storage, &mut self.decoder, &mut reader, &options);
         self.stats.num_bytes_read += storage
@@ -897,6 +918,7 @@ impl Scan {
     /// * [`ReadError::Internal`] if the table is missing from the directory.
     /// * Forwards [`Self::candidate_index`]'s return values on failure.
     /// * Forwards [`clp_s_table::ArchiveTables::layout`]'s return values on failure.
+    /// * Forwards [`RetainedColumns::plan`]'s return values on failure.
     fn leading_columns_to_decode(
         &self,
         read: &StreamRead,
@@ -905,12 +927,15 @@ impl Scan {
             return Ok(None);
         };
         let candidate = &self.candidates[self.candidate_index(ordinal)?];
-        let num_columns = if candidate.filter.is_some()
+        let (num_columns, columns) = if candidate.filter.is_some()
             && candidate.num_evaluation_columns < candidate.num_demanded_columns
         {
-            candidate.num_evaluation_columns
+            (
+                candidate.num_evaluation_columns,
+                candidate.demand.evaluation(),
+            )
         } else {
-            candidate.num_demanded_columns
+            (candidate.num_demanded_columns, &candidate.demanded)
         };
         if num_columns == candidate.num_columns {
             return Ok(None);
@@ -920,10 +945,13 @@ impl Scan {
             *tables.index().tables().table(ordinal).ok_or_else(|| {
                 ReadError::Internal(format!("table {ordinal:?} is missing").into())
             })?;
+        let layout = tables.layout(ordinal)?;
+        let retained = RetainedColumns::plan(&info, &layout, columns)?;
         Ok(Some(LeadingColumns {
             info,
-            layout: tables.layout(ordinal)?,
+            layout,
             num_columns,
+            retained,
         }))
     }
 
@@ -1006,6 +1034,10 @@ struct Candidate {
     filter: Option<CompiledTableFilter>,
 
     demand: Arc<ColumnDemand>,
+
+    /// The columns the scan reads: the demand plus the `log_event_idx` column.
+    demanded: ColumnSet,
+
     evaluation_dictionary_needs: DictionaryNeeds,
     dictionary_needs: DictionaryNeeds,
 
@@ -1084,6 +1116,7 @@ impl Candidate {
             demand: Arc::new(demand),
             num_evaluation_columns,
             num_demanded_columns: num_leading_columns(&demanded),
+            demanded,
             num_columns: layout.columns().len(),
         })
     }
@@ -1114,6 +1147,9 @@ struct StreamCursor {
     /// The decode of the stream, kept while its last table is decoded only up to some leading
     /// columns.
     reader: Option<StreamReader>,
+
+    /// The columns of the last table that the decode keeps, if it keeps only them.
+    retained_columns: Option<ColumnSet>,
 }
 
 /// The leading columns of one table to decode.
@@ -1122,6 +1158,9 @@ struct LeadingColumns {
     info: TableInfo,
     layout: Arc<TableLayout>,
     num_columns: usize,
+
+    /// The bytes the decode keeps, if it keeps only those of the needed columns of the table.
+    retained: Option<RetainedColumns>,
 }
 
 impl LeadingColumns {
@@ -1137,6 +1176,7 @@ impl LeadingColumns {
     /// Returns an error if:
     ///
     /// * Forwards [`ArchiveStorage::begin_stream`]'s return values on failure.
+    /// * Forwards [`ArchiveStorage::begin_retaining_stream`]'s return values on failure.
     /// * Forwards [`Self::decode`]'s return values on failure.
     fn begin_decode(
         &self,
@@ -1146,13 +1186,18 @@ impl LeadingColumns {
         buffer: PooledBuffer,
         options: &StreamReadOptions,
     ) -> Result<StreamReader, ReadError> {
-        let mut reader = storage.begin_stream(read, decoder, buffer, options)?;
+        let mut reader = match &self.retained {
+            None => storage.begin_stream(read, decoder, buffer, options)?,
+            Some(retained) => {
+                storage.begin_retaining_stream(read, &retained.ranges, decoder, buffer, options)?
+            }
+        };
         self.decode(storage, decoder, &mut reader, options)?;
         Ok(reader)
     }
 
     /// Decodes `reader` until it holds these columns, measuring them from the bytes as they are
-    /// decoded.
+    /// decoded unless the decode keeps only the needed columns.
     ///
     /// # Errors
     ///
@@ -1167,6 +1212,9 @@ impl LeadingColumns {
         reader: &mut StreamReader,
         options: &StreamReadOptions,
     ) -> Result<(), ReadError> {
+        if let Some(retained) = &self.retained {
+            return Ok(storage.decode_stream_to(reader, decoder, retained.end, options)?);
+        }
         let table_begin = usize::try_from(self.info.stream_offset).unwrap_or(usize::MAX);
         loop {
             let prefix = reader.decoded().get(table_begin..).unwrap_or_default();
@@ -1182,6 +1230,79 @@ impl LeadingColumns {
                 return Ok(());
             }
         }
+    }
+}
+
+/// The bytes of a stream that a decode keeps when the scan needs only some columns of its last
+/// table before any of their rows is selected.
+#[derive(Debug)]
+struct RetainedColumns {
+    columns: ColumnSet,
+
+    /// The stream ranges kept: the tables before the last one, then the columns.
+    ranges: Vec<Range<u64>>,
+
+    /// The number of bytes kept.
+    size: u64,
+
+    /// The end in the stream of the leading columns of the table that hold `columns`.
+    end: u64,
+}
+
+impl RetainedColumns {
+    /// Factory function.
+    ///
+    /// Plans a decode through the leading columns of the table `info`, the last of its stream,
+    /// that keeps the tables before it and only `columns` of it.
+    ///
+    /// # Returns
+    ///
+    /// On success, the plan, or `None` if one of the leading columns that hold `columns` is an
+    /// encoded-text column (its size is stored in the stream), or if `columns` take at least half
+    /// of the bytes of those leading columns.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// * Forwards [`TableLayout::leading_column_ranges`]'s return values on failure.
+    fn plan(
+        info: &TableInfo,
+        layout: &TableLayout,
+        columns: &ColumnSet,
+    ) -> Result<Option<Self>, ReadError> {
+        let num_columns = columns
+            .iter()
+            .last()
+            .map_or(0, |column| column.get() as usize + 1);
+        let Some(column_ranges) = layout.leading_column_ranges(info, num_columns)? else {
+            return Ok(None);
+        };
+        let table_begin = info.stream_offset;
+        let leading_size = column_ranges.last().map_or(0, |range| range.end);
+        let mut ranges: Vec<Range<u64>> = Vec::new();
+        if 0 < table_begin {
+            ranges.push(0..table_begin);
+        }
+        let mut columns_size = 0;
+        for column in columns.iter() {
+            let range = &column_ranges[column.get() as usize];
+            columns_size += range.end - range.start;
+            let range = table_begin + range.start..table_begin + range.end;
+            match ranges.last_mut() {
+                Some(last) if last.end == range.start => last.end = range.end,
+                _ => ranges.push(range),
+            }
+        }
+        if leading_size <= columns_size.saturating_mul(2) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            columns: columns.clone(),
+            ranges,
+            size: table_begin + columns_size,
+            end: table_begin + leading_size,
+        }))
     }
 }
 
@@ -1216,6 +1337,7 @@ struct BatchBuffers {
 mod tests {
     use std::num::NonZeroU32;
     use std::path::Path;
+    use std::path::PathBuf;
     use std::sync::Arc;
 
     use clp_s_query::Query;
@@ -1225,10 +1347,238 @@ mod tests {
     use crate::Archive;
     use crate::ArchiveId;
     use crate::ArchiveLocation;
+    use crate::ExecutionConfig;
     use crate::OutputRequirements;
     use crate::ReaderContext;
     use crate::ResultOrder;
     use crate::ScanRequest;
+    use crate::ScanStats;
+
+    const ORDERS: [ResultOrder; 2] = [
+        ResultOrder::Scan,
+        ResultOrder::LatestFirst {
+            limit: NonZeroU32::new(10).expect("the limit is non-zero"),
+        },
+    ];
+
+    /// # Returns
+    ///
+    /// The path of the fixture archive `name`.
+    fn fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/archives")
+            .join(name)
+    }
+
+    /// # Returns
+    ///
+    /// The fixture archive `name` opened in a context with windows of 256 rows, chunks of 4 KiB and
+    /// a memory budget of `memory_budget_size` bytes, on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// * Forwards [`crate::ReaderContextBuilder::build`]'s return values on failure.
+    /// * Forwards [`Archive::open`]'s return values on failure.
+    fn open(name: &str, memory_budget_size: Option<u64>) -> anyhow::Result<Archive> {
+        let config = ExecutionConfig {
+            batch_num_rows: NonZeroU32::new(256).expect("the window size is non-zero"),
+            stream_chunk_size: 4096,
+            ..ExecutionConfig::default()
+        };
+        let context = ReaderContext::builder()
+            .config(config)
+            .memory_budget_size(memory_budget_size)
+            .build()?;
+        Ok(Archive::open(
+            context,
+            ArchiveId::from(name),
+            ArchiveLocation::File(fixture(name)),
+        )?)
+    }
+
+    /// Scans `archive` for `kql`.
+    ///
+    /// # Returns
+    ///
+    /// The JSON of the selected records (none without JSON outputs) and the statistics of the
+    /// scan on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// * Forwards [`Query::from_kql`]'s return values on failure.
+    /// * Forwards [`crate::ScanRequestBuilder::build`]'s return values on failure.
+    /// * Forwards [`Archive::scan`]'s return values on failure.
+    /// * Forwards [`super::Scan::next_batch`]'s return values on failure.
+    fn scan(
+        archive: &Archive,
+        kql: &str,
+        outputs: OutputRequirements,
+        order: ResultOrder,
+    ) -> anyhow::Result<(Vec<String>, ScanStats)> {
+        let request = ScanRequest::builder()
+            .query(Query::from_kql(kql, &QueryOptions::default())?)
+            .outputs(outputs)
+            .order(order)
+            .build()?;
+        let mut scan = archive.scan(Arc::new(request), CancellationToken::new())?;
+        let mut records = Vec::new();
+        while let Some(batch) = scan.next_batch()? {
+            if let Some(json) = batch.json() {
+                for index in 0..batch.num_records() {
+                    let record = json.record(index).expect("every record is rendered");
+                    records.push(String::from_utf8(record.to_vec())?);
+                }
+            }
+        }
+        Ok((records, scan.stats()))
+    }
+
+    /// # Returns
+    ///
+    /// The JSON of the records of the fixture archive `name` whose `seq` is `seq`, found by a
+    /// scan that decodes every table in full, on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// * Forwards [`open`]'s return values on failure.
+    /// * Forwards [`scan`]'s return values on failure.
+    fn records_with_seq(name: &str, seq: i64) -> anyhow::Result<Vec<String>> {
+        let (records, _) = scan(
+            &open(name, None)?,
+            "*",
+            OutputRequirements::json(),
+            ResultOrder::Scan,
+        )?;
+        let field = format!("\"seq\":{seq},");
+        Ok(records
+            .into_iter()
+            .filter(|record| record.contains(&field))
+            .collect())
+    }
+
+    #[test]
+    fn tables_without_a_hit_reserve_only_the_bytes_of_their_filter_columns() -> anyhow::Result<()> {
+        const NAME: &str = "logs.ts-tables4k.clps";
+        let largest_table_size = open(NAME, None)?
+            .tables()
+            .iter()
+            .map(|info| info.uncompressed_size)
+            .max()
+            .expect("the archive has tables");
+        let archive = open(NAME, Some(largest_table_size - 1))?;
+        let num_rows: u64 = archive
+            .tables()
+            .iter()
+            .map(|info| u64::from(info.num_rows))
+            .sum();
+        let cases = ORDERS
+            .map(|order| (order, OutputRequirements::json()))
+            .into_iter()
+            .chain([(ResultOrder::Scan, OutputRequirements::none())]);
+        for (order, outputs) in cases {
+            let (records, stats) = scan(&archive, "latency_ms: -1", outputs, order)?;
+            assert_eq!(records, Vec::<String>::new(), "{order:?} {outputs:?}");
+            assert_eq!(stats.num_records_selected, 0, "{order:?} {outputs:?}");
+            assert_eq!(stats.num_rows_scanned, num_rows, "{order:?} {outputs:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_selected_row_restarts_a_retained_decode_and_resumes_its_scan() -> anyhow::Result<()> {
+        const NAME: &str = "logs.ts-tables4k.clps";
+        const SEQ: i64 = 2000;
+        let archive = open(NAME, None)?;
+        let hit_table = archive.tables()[0];
+        let expected = records_with_seq(NAME, SEQ)?;
+        assert_eq!(expected.len(), 1);
+        for order in ORDERS {
+            let (_, without_hit) = scan(&archive, "seq: -1", OutputRequirements::json(), order)?;
+            let (records, with_hit) = scan(
+                &archive,
+                &format!("seq: {SEQ}"),
+                OutputRequirements::json(),
+                order,
+            )?;
+            assert_eq!(records, expected, "{order:?}");
+            assert_eq!(
+                with_hit.num_decoded_bytes - without_hit.num_decoded_bytes,
+                hit_table.uncompressed_size,
+                "{order:?}: the hit's stream is decoded again from its start"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn earlier_tables_of_a_stream_are_kept_whole_beside_the_filter_columns_of_its_last_table()
+    -> anyhow::Result<()> {
+        const NAME: &str = "logs.ts.clps";
+        let last_table = *open(NAME, None)?
+            .tables()
+            .last()
+            .expect("the archive has tables");
+        let stream_size = last_table.stream_offset + last_table.uncompressed_size;
+        let archive = open(NAME, Some(stream_size - 1))?;
+        assert!(
+            archive
+                .tables()
+                .iter()
+                .all(|info| info.stream_id == last_table.stream_id),
+            "the archive has one stream"
+        );
+        for order in ORDERS {
+            let (_, without_hit) = scan(&archive, "seq: -1", OutputRequirements::json(), order)?;
+            for seq in [2, 153] {
+                let (records, stats) = scan(
+                    &archive,
+                    &format!("seq: {seq}"),
+                    OutputRequirements::json(),
+                    order,
+                )?;
+                assert_eq!(records, records_with_seq(NAME, seq)?, "{order:?} {seq}");
+                assert_eq!(records.len(), 1, "{order:?} {seq}");
+                assert_eq!(
+                    stats.num_decoded_bytes, without_hit.num_decoded_bytes,
+                    "{order:?} {seq}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_selected_row_in_the_last_table_of_a_stream_decodes_the_stream_again() -> anyhow::Result<()>
+    {
+        const NAME: &str = "logs.ts.clps";
+        const SEQ: i64 = 1071;
+        let archive = open(NAME, None)?;
+        let last_table = *archive.tables().last().expect("the archive has tables");
+        let expected = records_with_seq(NAME, SEQ)?;
+        assert_eq!(expected.len(), 1);
+        for order in ORDERS {
+            let (_, without_hit) = scan(&archive, "seq: -1", OutputRequirements::json(), order)?;
+            let (records, with_hit) = scan(
+                &archive,
+                &format!("seq: {SEQ}"),
+                OutputRequirements::json(),
+                order,
+            )?;
+            assert_eq!(records, expected, "{order:?}");
+            assert_eq!(
+                with_hit.num_decoded_bytes - without_hit.num_decoded_bytes,
+                last_table.stream_offset + last_table.uncompressed_size,
+                "{order:?}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn scans_load_the_output_dictionaries_only_once_a_row_is_selected() -> anyhow::Result<()> {

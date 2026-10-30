@@ -17,6 +17,7 @@ use crate::ArchiveTables;
 use crate::ColumnBatch;
 use crate::ColumnEncoding;
 use crate::ColumnIndex;
+use crate::ColumnSet;
 use crate::EncodedTextBatch;
 use crate::LeI64;
 use crate::LeadingColumnsSize;
@@ -30,8 +31,8 @@ pub struct Table {
     layout: Arc<TableLayout>,
     bytes: TableBytes,
 
-    /// The leading columns the bytes hold: every layout column unless the table was loaded from
-    /// a prefix of its bytes.
+    /// The columns the bytes hold: every layout column unless the table was loaded from a prefix
+    /// of its bytes or from some of its columns.
     loaded: LoadedColumns,
 }
 
@@ -73,11 +74,19 @@ impl Table {
     /// * [`TableError::ColumnTiling`] if `loaded` holds more columns or bytes than the table.
     /// * Forwards [`ArchiveTables::layout`]'s return values on failure.
     /// * Forwards [`ColumnData::tile`]'s return values on failure.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `loaded` lacks a column before its last one (see [`Self::load_columns`]).
     pub fn load_after(
         archive: Arc<ArchiveTables>,
         bytes: TableBytes,
         loaded: LoadedColumns,
     ) -> Result<Self, TableError> {
+        assert!(
+            loaded.columns.iter().all(Option::is_some),
+            "only the leading columns of a table can be loaded after"
+        );
         let info = *bytes.info();
         let layout = archive.layout(info.ordinal)?;
         if loaded.columns.len() > layout.columns().len() || loaded.size > bytes.as_bytes().len() {
@@ -96,6 +105,67 @@ impl Table {
             layout,
             bytes,
             loaded,
+        })
+    }
+
+    /// Factory function.
+    ///
+    /// Loads only `columns` of a table, checked like [`Self::load`], from `bytes`, which hold
+    /// those columns back to back in buffer order instead of the table's bytes.
+    ///
+    /// # Returns
+    ///
+    /// The loaded table on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// * Forwards [`ArchiveTables::layout`]'s return values on failure.
+    /// * Forwards [`ColumnData::tile`]'s return values on failure.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `columns` was built for a layout with a different number of columns.
+    pub fn load_columns(
+        archive: Arc<ArchiveTables>,
+        bytes: TableBytes,
+        columns: &ColumnSet,
+    ) -> Result<Self, TableError> {
+        let info = *bytes.info();
+        let layout = archive.layout(info.ordinal)?;
+        assert_eq!(
+            columns.num_columns(),
+            layout.num_columns(),
+            "the columns were selected from another layout"
+        );
+        let specs = layout.columns();
+        let tiled = ColumnData::tile(
+            columns
+                .iter()
+                .map(|column| specs[column.get() as usize].encoding),
+            bytes.as_bytes(),
+            true,
+            info.num_rows,
+            info.ordinal,
+            LoadedColumns::default(),
+        )?;
+        let num_columns = columns
+            .iter()
+            .last()
+            .map_or(0, |column| column.get() as usize + 1);
+        let mut loaded = vec![None; num_columns];
+        for (column, data) in columns.iter().zip(tiled.columns) {
+            loaded[column.get() as usize] = data;
+        }
+        Ok(Self {
+            archive,
+            layout,
+            bytes,
+            loaded: LoadedColumns {
+                columns: loaded,
+                size: tiled.size,
+            },
         })
     }
 
@@ -142,13 +212,14 @@ impl Table {
     ///
     /// Whether the bytes of `column` are loaded.
     #[must_use]
-    pub const fn is_column_loaded(&self, column: ColumnIndex) -> bool {
-        (column.get() as usize) < self.loaded.columns.len()
+    pub fn is_column_loaded(&self, column: ColumnIndex) -> bool {
+        self.column_data(column).is_some()
     }
 
     /// # Returns
     ///
-    /// The checked leading columns, for [`Self::load_after`].
+    /// The checked columns, for [`Self::load_after`] if the table was not loaded by
+    /// [`Self::load_columns`].
     #[must_use]
     pub fn loaded_columns(&self) -> LoadedColumns {
         self.loaded.clone()
@@ -158,7 +229,10 @@ impl Table {
     ///
     /// The validated byte ranges of `column`, or `None` if it is outside the layout or not loaded.
     pub(crate) fn column_data(&self, column: ColumnIndex) -> Option<&ColumnData> {
-        self.loaded.columns.get(column.get() as usize)
+        self.loaded
+            .columns
+            .get(column.get() as usize)
+            .and_then(Option::as_ref)
     }
 
     /// Restricts one column to the table rows `rows`.
@@ -311,10 +385,12 @@ impl Table {
     }
 }
 
-/// The checked leading columns of a table loaded from a prefix of its bytes.
+/// The checked columns of a table loaded from part of its bytes: its leading columns, or the
+/// columns given to [`Table::load_columns`].
 #[derive(Clone, Debug, Default)]
 pub struct LoadedColumns {
-    columns: Vec<ColumnData>,
+    /// The columns up to the last loaded one, by column index; `None` for a column not loaded.
+    columns: Vec<Option<ColumnData>>,
 
     /// The end of the last column.
     size: usize,
@@ -408,7 +484,7 @@ impl ColumnData {
             if let Self::EncodedText { logtypes, .. } = &column {
                 variable_offsets.push((logtypes.clone(), cursor.num_variables));
             }
-            columns.push(column);
+            columns.push(Some(column));
         }
         let is_tiled = is_truncated || (is_complete && cursor.position == bytes.len());
         if !is_tiled {
@@ -454,34 +530,26 @@ impl ColumnData {
         let overrun = || TableError::ColumnTiling(table);
         let mut position: u64 = 0;
         for encoding in encodings {
-            let size = match encoding {
-                ColumnEncoding::Int64
-                | ColumnEncoding::DeltaInt64
-                | ColumnEncoding::Float64
-                | ColumnEncoding::DictionaryFloat
-                | ColumnEncoding::VariableString => num_rows.checked_mul(8),
-                ColumnEncoding::Boolean => Some(num_rows),
-                ColumnEncoding::FormattedFloat64 => num_rows.checked_mul(8 + 2),
-                ColumnEncoding::Timestamp => num_rows.checked_mul(8 + 8),
-                ColumnEncoding::ClpString | ColumnEncoding::UnstructuredArray => {
-                    let count_end = num_rows
-                        .checked_mul(8)
-                        .and_then(|size| position.checked_add(size))
-                        .and_then(|logtypes_end| logtypes_end.checked_add(8))
-                        .filter(|count_end| *count_end <= table_size)
-                        .ok_or_else(overrun)?;
-                    let count = usize::try_from(count_end)
-                        .ok()
-                        .and_then(|end| prefix.get(end - 8..end));
-                    let Some(count) = count else {
-                        return Ok(LeadingColumnsSize::AtLeast(count_end));
-                    };
-                    let mut value = [0; 8];
-                    value.copy_from_slice(count);
-                    u64::from_le_bytes(value)
-                        .checked_mul(8)
-                        .and_then(|size| size.checked_add(count_end - position))
-                }
+            let size = if let Some(row_size) = encoding.row_size() {
+                num_rows.checked_mul(row_size)
+            } else {
+                let count_end = num_rows
+                    .checked_mul(8)
+                    .and_then(|size| position.checked_add(size))
+                    .and_then(|logtypes_end| logtypes_end.checked_add(8))
+                    .filter(|count_end| *count_end <= table_size)
+                    .ok_or_else(overrun)?;
+                let count = usize::try_from(count_end)
+                    .ok()
+                    .and_then(|end| prefix.get(end - 8..end));
+                let Some(count) = count else {
+                    return Ok(LeadingColumnsSize::AtLeast(count_end));
+                };
+                let mut value = [0; 8];
+                value.copy_from_slice(count);
+                u64::from_le_bytes(value)
+                    .checked_mul(8)
+                    .and_then(|size| size.checked_add(count_end - position))
             };
             position = size
                 .and_then(|size| position.checked_add(size))
@@ -695,7 +763,7 @@ mod tests {
             TABLE,
             LoadedColumns::default(),
         )?;
-        Ok(loaded.columns.into_boxed_slice())
+        Ok(loaded.columns.into_iter().flatten().collect())
     }
 
     /// # Returns
@@ -869,7 +937,10 @@ mod tests {
                 ColumnData::tile(encodings.iter().copied(), &bytes, true, 2, TABLE, loaded)?;
             assert_eq!(
                 complete.columns,
-                tile(&encodings, &bytes, 2)?.into_vec(),
+                tile(&encodings, &bytes, 2)?
+                    .into_iter()
+                    .map(Some)
+                    .collect::<Vec<_>>(),
                 "{size} bytes"
             );
         }

@@ -85,6 +85,25 @@ impl ColumnEncoding {
     pub const fn is_delta_encoded(self) -> bool {
         matches!(self, Self::DeltaInt64 | Self::Timestamp)
     }
+
+    /// # Returns
+    ///
+    /// The number of bytes each row takes in a column of this encoding, or `None` for an
+    /// encoded-text column, whose size depends on the variable count stored in it.
+    #[must_use]
+    pub const fn row_size(self) -> Option<u64> {
+        match self {
+            Self::Int64
+            | Self::DeltaInt64
+            | Self::Float64
+            | Self::DictionaryFloat
+            | Self::VariableString => Some(8),
+            Self::Boolean => Some(1),
+            Self::FormattedFloat64 => Some(8 + 2),
+            Self::Timestamp => Some(8 + 8),
+            Self::ClpString | Self::UnstructuredArray => None,
+        }
+    }
 }
 
 #[cfg(test)]

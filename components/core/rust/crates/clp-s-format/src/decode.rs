@@ -1,5 +1,6 @@
 //! Decoding of packed streams and sections into pooled buffers.
 
+use std::ops::Range;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
@@ -30,9 +31,16 @@ pub struct StreamDecoder {
 
     /// The session whose frame the context is decoding; 0 when none is.
     session_id: u64,
+
+    /// Where sessions that keep only some byte ranges decode the bytes they drop; empty until
+    /// the first such session begins.
+    ring: Vec<u8>,
 }
 
 impl StreamDecoder {
+    /// The size of the ring, small enough to stay in a core's L2 cache.
+    const RING_SIZE: usize = 256 * 1024;
+
     /// Factory function.
     ///
     /// # Returns
@@ -49,6 +57,7 @@ impl StreamDecoder {
         Ok(Self {
             context,
             session_id: 0,
+            ring: Vec::new(),
         })
     }
 
@@ -137,23 +146,50 @@ impl StreamDecoder {
         read: &StreamRead,
         mut buffer: PooledBuffer,
     ) -> Result<StreamDecodeSession, FormatError> {
-        static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
-
         let plan = DecodePlan::new(read, &mut buffer)?;
-        // Stable output requires the buffer to hold the whole frame, so only full decodes use it.
-        self.reset(plan.is_full_stream)
-            .map_err(|code| FormatError::corrupt(plan.location, zstd_reason(code)))?;
-        self.session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
-        Ok(StreamDecodeSession {
-            session_id: self.session_id,
-            owned: Some(buffer),
-            shared: None,
-            plan,
-            output_position: 0,
-            consumed_size: 0,
-            next_input_size: 0,
-            is_frame_finished: false,
-        })
+        self.start(plan, buffer, None)
+    }
+
+    /// Starts a decode of `read` like [`Self::begin`] that keeps only the decoded bytes of the
+    /// stream ranges `retained`, back to back in `buffer`.
+    ///
+    /// # Returns
+    ///
+    /// The decode session on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// * [`FormatError::Resource`] if the decoder's ring cannot be allocated.
+    /// * Forwards [`DecodePlan::of`]'s return values on failure.
+    /// * Forwards [`prepare_buffer`]'s return values on failure.
+    /// * Forwards [`Self::start`]'s return values on failure.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the ranges of `retained` are not sorted and disjoint, or extend past the planned
+    /// prefix.
+    pub fn begin_retaining(
+        &mut self,
+        read: &StreamRead,
+        retained: &[Range<u64>],
+        mut buffer: PooledBuffer,
+    ) -> Result<StreamDecodeSession, FormatError> {
+        let plan = DecodePlan::of(read)?;
+        let retained = RetainedRanges::new(retained, plan.prefix_size);
+        prepare_buffer(&mut buffer, "retained stream bytes", retained.size())?;
+        if self.ring.is_empty() {
+            let mut ring = Vec::new();
+            ring.try_reserve_exact(Self::RING_SIZE).map_err(|_| {
+                FormatError::Resource(ResourceError::AllocationFailed {
+                    size: Self::RING_SIZE as u64,
+                })
+            })?;
+            ring.resize(Self::RING_SIZE, 0);
+            self.ring = ring;
+        }
+        self.start(plan, buffer, Some(retained))
     }
 
     /// Decodes a section frame whose decoded size is not stored.
@@ -203,6 +239,42 @@ impl StreamDecoder {
         Ok(SharedBytes::from(decoded))
     }
 
+    /// Starts a session of `plan` into `buffer`, which keeps only `retained` if given.
+    ///
+    /// # Returns
+    ///
+    /// The decode session on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// * [`FormatError::Corrupt`] if the zstd context cannot be reset.
+    fn start(
+        &mut self,
+        plan: DecodePlan,
+        buffer: PooledBuffer,
+        retained: Option<RetainedRanges>,
+    ) -> Result<StreamDecodeSession, FormatError> {
+        static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+        // Stable output requires the buffer to hold the whole frame, so only full decodes use it.
+        self.reset(plan.is_full_stream && retained.is_none())
+            .map_err(|code| FormatError::corrupt(plan.location, zstd_reason(code)))?;
+        self.session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+        Ok(StreamDecodeSession {
+            session_id: self.session_id,
+            owned: Some(buffer),
+            shared: None,
+            plan,
+            retained,
+            output_position: 0,
+            consumed_size: 0,
+            next_input_size: 0,
+            is_frame_finished: false,
+        })
+    }
+
     /// Resets the context for a new frame.
     ///
     /// # Errors
@@ -242,6 +314,11 @@ pub struct StreamDecodeSession {
     shared: Option<StreamBuffer>,
 
     plan: DecodePlan,
+
+    /// The byte ranges the session keeps, or `None` if it keeps every decoded byte.
+    retained: Option<RetainedRanges>,
+
+    /// The number of leading bytes of the stream decoded, whether kept or not.
     output_position: usize,
 
     /// The number of compressed bytes zstd consumed.
@@ -289,8 +366,8 @@ impl StreamDecodeSession {
     }
 
     /// Feeds `chunk`, the continuation of the compressed frame, until the first `target_size`
-    /// decoded bytes are available; a target equal to the planned prefix of a whole stream also
-    /// waits for the end of the frame.
+    /// bytes of the stream are decoded; a target equal to the planned prefix of a whole stream
+    /// also waits for the end of the frame.
     ///
     /// The decoder may run past an intermediate target by up to one block.
     ///
@@ -328,51 +405,13 @@ impl StreamDecodeSession {
         if self.has_decoded(target_size) {
             return Ok(0);
         }
-        let corrupt = |reason| FormatError::corrupt(plan.location, reason);
-        let is_intermediate = target < plan.prefix_size;
-        // zstd rejects a stable output buffer whose size changes between calls.
-        let limit = if plan.is_full_stream {
-            plan.prefix_size
+        let consumed = if self.retained.is_some() {
+            self.decode_retained(decoder, chunk, target)?
         } else {
-            target
+            self.decode_in_place(decoder, chunk, target)?
         };
-        let buffer = self
-            .owned
-            .as_mut()
-            .expect("the session's buffer must not be shared while decoding");
-        let mut output = PrefixBuffer::new(buffer.as_mut_vec(), limit);
-        let mut out_buffer = OutBuffer::around_pos(&mut output, self.output_position);
-        let mut consumed = 0;
-        while consumed < chunk.len() {
-            if out_buffer.pos() >= target && (is_intermediate || !plan.is_full_stream) {
-                break;
-            }
-            let feed_end = if plan.is_full_stream && is_intermediate {
-                chunk.len().min(consumed + self.next_input_size.max(1))
-            } else {
-                chunk.len()
-            };
-            let mut in_buffer = InBuffer::around(&chunk[consumed..feed_end]);
-            let output_position = out_buffer.pos();
-            let hint = decoder
-                .context
-                .decompress_stream(&mut out_buffer, &mut in_buffer)
-                .map_err(|code| corrupt(zstd_reason(code)))?;
-            consumed += in_buffer.pos();
-            self.next_input_size = hint;
-            if 0 == hint {
-                self.is_frame_finished = true;
-                if consumed < chunk.len() {
-                    return Err(corrupt(CorruptionReason::FrameSizeMismatch));
-                }
-                break;
-            }
-            if 0 == in_buffer.pos() && output_position == out_buffer.pos() {
-                break;
-            }
-        }
-        self.output_position = out_buffer.pos();
         self.consumed_size += consumed as u64;
+        let corrupt = |reason| FormatError::corrupt(plan.location, reason);
         if self.consumed_size > plan.compressed_size {
             return Err(corrupt(CorruptionReason::FrameSizeMismatch));
         }
@@ -387,8 +426,8 @@ impl StreamDecodeSession {
 
     /// # Returns
     ///
-    /// Whether the first `target_size` decoded bytes are available; for the planned prefix of a
-    /// whole stream, also whether the frame has ended.
+    /// Whether the first `target_size` bytes of the stream are decoded; for the planned prefix of
+    /// a whole stream, also whether the frame has ended.
     #[must_use]
     pub const fn has_decoded(&self, target_size: u64) -> bool {
         if target_size < self.plan.prefix_size as u64 {
@@ -400,7 +439,16 @@ impl StreamDecodeSession {
 
     /// # Returns
     ///
-    /// The bytes decoded so far.
+    /// The number of leading bytes of the stream decoded so far, whether kept or not.
+    #[must_use]
+    pub const fn decoded_size(&self) -> u64 {
+        self.output_position as u64
+    }
+
+    /// # Returns
+    ///
+    /// The bytes decoded so far; for a session begun by [`StreamDecoder::begin_retaining`], the
+    /// bytes of the retained ranges decoded so far, back to back.
     #[must_use]
     pub fn decoded(&self) -> &[u8] {
         match (&self.owned, &self.shared) {
@@ -468,6 +516,150 @@ impl StreamDecodeSession {
             ));
         }
         Ok(self.share())
+    }
+
+    /// Feeds `chunk` like [`Self::decode_until`] into the bytes of the buffer past those decoded,
+    /// for a session that keeps every decoded byte.
+    ///
+    /// # Returns
+    ///
+    /// The number of leading bytes of `chunk` consumed on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// * [`FormatError::Corrupt`] if the frame is malformed or is followed by more bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the buffer is shared.
+    fn decode_in_place(
+        &mut self,
+        decoder: &mut StreamDecoder,
+        chunk: &[u8],
+        target: usize,
+    ) -> Result<usize, FormatError> {
+        let plan = self.plan;
+        let corrupt = |reason| FormatError::corrupt(plan.location, reason);
+        let is_intermediate = target < plan.prefix_size;
+        // zstd rejects a stable output buffer whose size changes between calls.
+        let limit = if plan.is_full_stream {
+            plan.prefix_size
+        } else {
+            target
+        };
+        let buffer = self
+            .owned
+            .as_mut()
+            .expect("the session's buffer must not be shared while decoding");
+        let mut output = PrefixBuffer::new(buffer.as_mut_vec(), limit);
+        let mut out_buffer = OutBuffer::around_pos(&mut output, self.output_position);
+        let mut consumed = 0;
+        while consumed < chunk.len() {
+            if out_buffer.pos() >= target && (is_intermediate || !plan.is_full_stream) {
+                break;
+            }
+            let feed_end = if plan.is_full_stream && is_intermediate {
+                chunk.len().min(consumed + self.next_input_size.max(1))
+            } else {
+                chunk.len()
+            };
+            let mut in_buffer = InBuffer::around(&chunk[consumed..feed_end]);
+            let output_position = out_buffer.pos();
+            let hint = decoder
+                .context
+                .decompress_stream(&mut out_buffer, &mut in_buffer)
+                .map_err(|code| corrupt(zstd_reason(code)))?;
+            consumed += in_buffer.pos();
+            self.next_input_size = hint;
+            if 0 == hint {
+                self.is_frame_finished = true;
+                if consumed < chunk.len() {
+                    return Err(corrupt(CorruptionReason::FrameSizeMismatch));
+                }
+                break;
+            }
+            if 0 == in_buffer.pos() && output_position == out_buffer.pos() {
+                break;
+            }
+        }
+        self.output_position = out_buffer.pos();
+        Ok(consumed)
+    }
+
+    /// Feeds `chunk` like [`Self::decode_until`] for a session that keeps only some byte ranges:
+    /// the bytes it keeps are decoded into the buffer after those kept so far, the others into
+    /// the decoder's ring.
+    ///
+    /// # Returns
+    ///
+    /// The number of leading bytes of `chunk` consumed on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// * [`FormatError::Corrupt`] if the frame is malformed or is followed by more bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the buffer is shared, or if the session keeps every decoded byte.
+    fn decode_retained(
+        &mut self,
+        decoder: &mut StreamDecoder,
+        chunk: &[u8],
+        target: usize,
+    ) -> Result<usize, FormatError> {
+        let plan = self.plan;
+        let corrupt = |reason| FormatError::corrupt(plan.location, reason);
+        let is_frame_end_awaited = plan.is_full_stream && target == plan.prefix_size;
+        let retained = self
+            .retained
+            .as_mut()
+            .expect("the session keeps only some byte ranges");
+        let kept = self
+            .owned
+            .as_mut()
+            .expect("the session's buffer must not be shared while decoding")
+            .as_mut_vec();
+        let StreamDecoder { context, ring, .. } = decoder;
+        let mut consumed = 0;
+        while consumed < chunk.len() && (self.output_position < target || is_frame_end_awaited) {
+            let run = retained.run_at(self.output_position);
+            let run_size = run.end.min(target) - self.output_position;
+            let mut in_buffer = InBuffer::around(&chunk[consumed..]);
+            let (num_decoded, hint) = if run.is_kept {
+                let num_kept = kept.len();
+                let mut output = PrefixBuffer::new(kept, num_kept + run_size);
+                let mut out_buffer = OutBuffer::around_pos(&mut output, num_kept);
+                let hint = context
+                    .decompress_stream(&mut out_buffer, &mut in_buffer)
+                    .map_err(|code| corrupt(zstd_reason(code)))?;
+                (out_buffer.pos() - num_kept, hint)
+            } else {
+                let ring_size = run_size.min(ring.len());
+                let mut out_buffer = OutBuffer::around(&mut ring[..ring_size]);
+                let hint = context
+                    .decompress_stream(&mut out_buffer, &mut in_buffer)
+                    .map_err(|code| corrupt(zstd_reason(code)))?;
+                (out_buffer.pos(), hint)
+            };
+            consumed += in_buffer.pos();
+            self.output_position += num_decoded;
+            self.next_input_size = hint;
+            if 0 == hint {
+                self.is_frame_finished = true;
+                if consumed < chunk.len() {
+                    return Err(corrupt(CorruptionReason::FrameSizeMismatch));
+                }
+                break;
+            }
+            if 0 == in_buffer.pos() && 0 == num_decoded {
+                break;
+            }
+        }
+        Ok(consumed)
     }
 
     /// # Returns
@@ -615,7 +807,7 @@ struct DecodePlan {
 impl DecodePlan {
     /// Factory function.
     ///
-    /// Validates `read` and clears `buffer` for decoding.
+    /// Validates `read` and clears `buffer` for decoding its planned prefix.
     ///
     /// # Returns
     ///
@@ -625,9 +817,26 @@ impl DecodePlan {
     ///
     /// Returns an error if:
     ///
-    /// * [`FormatError::Corrupt`] if the planned prefix is larger than the stream.
-    /// * [`FormatError::LimitExceeded`] if the planned prefix exceeds the capacity of `buffer`.
+    /// * Forwards [`Self::of`]'s return values on failure.
+    /// * Forwards [`prepare_buffer`]'s return values on failure.
     fn new(read: &StreamRead, buffer: &mut PooledBuffer) -> Result<Self, FormatError> {
+        let plan = Self::of(read)?;
+        prepare_buffer(buffer, "planned stream prefix", read.decoded_prefix_size)?;
+        Ok(plan)
+    }
+
+    /// Factory function.
+    ///
+    /// # Returns
+    ///
+    /// The plan of `read` on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// * [`FormatError::Corrupt`] if the planned prefix is larger than the stream.
+    fn of(read: &StreamRead) -> Result<Self, FormatError> {
         let location = FormatLocation::PackedStream(read.stream.id);
         if read.decoded_prefix_size > read.stream.uncompressed_size {
             return Err(FormatError::corrupt(
@@ -638,10 +847,6 @@ impl DecodePlan {
                 },
             ));
         }
-        let vec = buffer.as_mut_vec();
-        vec.clear();
-        let capacity = vec.capacity() as u64;
-        FormatError::check_limit("planned stream prefix", read.decoded_prefix_size, capacity)?;
         Ok(Self {
             location,
             prefix_size: usize::try_from(read.decoded_prefix_size).unwrap_or(usize::MAX),
@@ -649,6 +854,92 @@ impl DecodePlan {
             is_full_stream: read.decoded_prefix_size == read.stream.uncompressed_size,
         })
     }
+}
+
+/// The sorted, disjoint byte ranges of a stream that a decode session keeps.
+#[derive(Debug)]
+struct RetainedRanges {
+    ranges: Box<[Range<usize>]>,
+
+    /// The index in `ranges` of the first range that does not end before the decoded bytes.
+    next: usize,
+}
+
+impl RetainedRanges {
+    /// Factory function.
+    ///
+    /// # Returns
+    ///
+    /// The ranges of `ranges`, which lie inside a planned prefix of `prefix_size` bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ranges` are not sorted and disjoint, or extend past `prefix_size`.
+    fn new(ranges: &[Range<u64>], prefix_size: usize) -> Self {
+        let mut previous_end = 0;
+        let ranges = ranges
+            .iter()
+            .map(|range| {
+                assert!(
+                    previous_end <= range.start
+                        && range.start <= range.end
+                        && range.end <= prefix_size as u64,
+                    "retained ranges must be sorted, disjoint and inside the planned prefix"
+                );
+                previous_end = range.end;
+                let offset = |offset| {
+                    usize::try_from(offset).expect("the range lies inside the planned prefix")
+                };
+                offset(range.start)..offset(range.end)
+            })
+            .collect();
+        Self { ranges, next: 0 }
+    }
+
+    /// # Returns
+    ///
+    /// The number of bytes the ranges hold.
+    fn size(&self) -> u64 {
+        self.ranges.iter().map(|range| range.len() as u64).sum()
+    }
+
+    /// Moves past the ranges that end at or before stream offset `position`.
+    ///
+    /// # Returns
+    ///
+    /// The run of bytes starting at `position` that are all kept or all dropped.
+    fn run_at(&mut self, position: usize) -> RetainedRun {
+        while self
+            .ranges
+            .get(self.next)
+            .is_some_and(|range| range.end <= position)
+        {
+            self.next += 1;
+        }
+        match self.ranges.get(self.next) {
+            Some(range) if range.start <= position => RetainedRun {
+                end: range.end,
+                is_kept: true,
+            },
+            Some(range) => RetainedRun {
+                end: range.start,
+                is_kept: false,
+            },
+            None => RetainedRun {
+                end: usize::MAX,
+                is_kept: false,
+            },
+        }
+    }
+}
+
+/// A run of stream bytes that a decode session either keeps or drops as a whole.
+#[derive(Clone, Copy, Debug)]
+struct RetainedRun {
+    /// The stream offset past the run.
+    end: usize,
+
+    is_kept: bool,
 }
 
 /// A pooled vector whose writable region is capped at the planned prefix size, so zstd never
@@ -703,6 +994,23 @@ unsafe impl WriteBuf for PrefixBuffer<'_> {
 /// # Returns
 ///
 /// The corruption reason for the zstd error `code`.
+/// Clears `buffer` for a decode of `output_size` bytes, `what` the decode writes into it.
+///
+/// # Errors
+///
+/// Returns an error if:
+///
+/// * [`FormatError::LimitExceeded`] if `output_size` exceeds the capacity of `buffer`.
+fn prepare_buffer(
+    buffer: &mut PooledBuffer,
+    what: &'static str,
+    output_size: u64,
+) -> Result<(), FormatError> {
+    let vec = buffer.as_mut_vec();
+    vec.clear();
+    FormatError::check_limit(what, output_size, vec.capacity() as u64)
+}
+
 fn zstd_reason(code: zstd_safe::ErrorCode) -> CorruptionReason {
     CorruptionReason::Zstd(zstd_safe::get_error_name(code).into())
 }
@@ -1023,6 +1331,68 @@ mod tests {
         session.decode_until(&mut decoder, &frame[consumed..], 200_000)?;
         assert!(session.has_decoded(200_000));
         assert_eq!(&session.finish()?[..], &content[..200_000]);
+        Ok(())
+    }
+
+    #[test]
+    fn retaining_sessions_keep_their_ranges_across_ring_boundaries() -> anyhow::Result<()> {
+        const RING_SIZE: u64 = StreamDecoder::RING_SIZE as u64;
+        const STREAM_SIZE: u64 = 4 * RING_SIZE + 1000;
+        let content: Vec<u8> = (0..STREAM_SIZE)
+            .map(|index| u8::try_from((index * 7 + index / 1000) % 251).expect("below 251"))
+            .collect();
+        let frame = compress(&content);
+        let retained = [
+            0..100,
+            RING_SIZE - 10..RING_SIZE + 10,
+            RING_SIZE + 10..RING_SIZE + 20,
+            2 * RING_SIZE + 5..3 * RING_SIZE + 7,
+        ];
+        let kept_before = |end: u64| -> Vec<u8> {
+            retained
+                .iter()
+                .filter(|range| range.start < end)
+                .flat_map(|range| {
+                    let range = usize::try_from(range.start).expect("inside the stream")
+                        ..usize::try_from(range.end.min(end)).expect("inside the stream");
+                    content[range].iter().copied()
+                })
+                .collect()
+        };
+        let mut decoder = StreamDecoder::new()?;
+        for prefix_size in [STREAM_SIZE, 3 * RING_SIZE + 500] {
+            let read = stream_read(&frame, STREAM_SIZE, prefix_size);
+            for chunk_size in [4096, frame.len()] {
+                let kept = kept_before(prefix_size);
+                let mut session =
+                    decoder.begin_retaining(&read, &retained, buffer(kept.len() as u64))?;
+                let mut chunks = frame.chunks(chunk_size);
+                let mut pending: &[u8] = &[];
+                for target in [
+                    50,
+                    RING_SIZE - 20,
+                    RING_SIZE,
+                    2 * RING_SIZE + 5,
+                    3 * RING_SIZE + 7,
+                    prefix_size,
+                ] {
+                    while !session.has_decoded(target) {
+                        if pending.is_empty() {
+                            pending = chunks.next().expect("the frame holds the target");
+                        }
+                        let consumed = session.decode_until(&mut decoder, pending, target)?;
+                        pending = &pending[consumed..];
+                    }
+                    assert_eq!(session.decoded_size(), target, "{chunk_size}-byte chunks");
+                    assert_eq!(
+                        session.decoded(),
+                        kept_before(target).as_slice(),
+                        "target {target}, {chunk_size}-byte chunks"
+                    );
+                }
+                assert_eq!(&session.finish()?[..], kept.as_slice());
+            }
+        }
         Ok(())
     }
 
