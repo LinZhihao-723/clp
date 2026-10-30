@@ -3595,11 +3595,12 @@ Format facts to port exactly (C++ references in brackets):
   cache, so the bytes dropped are never written to memory. It stops exactly at every target,
   `decoded_size()` counts every decoded byte, kept or not, and `continue_in(buffer)` continues it
   in a new buffer after a copy of the bytes kept so far, leaving the old one to whoever shares
-  it. The frame must fill its range exactly (`ZSTD_findFrameCompressedSize`). `TableBytes::new`
-  slices a whole table out of a decoded stream; `TableBytes::new_prefix` slices the leading bytes
-  of a table out of a decoded prefix that may end inside it. `decode_section` sizes by
-  `ZSTD_decompressBound` under `ReaderLimits::max_section_decoded_size`. The static zstd APIs
-  come from the `experimental` feature of `zstd-safe` (already enabled in the workspace).
+  it. `release_buffer()` leaves a session's buffer to whoever shares it, after which the session
+  decodes nothing more. The frame must fill its range exactly (`ZSTD_findFrameCompressedSize`).
+  `TableBytes::new` slices a whole table out of a decoded stream; `TableBytes::new_prefix` slices
+  the leading bytes of a table out of a decoded prefix that may end inside it. `decode_section`
+  sizes by `ZSTD_decompressBound` under `ReaderLimits::max_section_decoded_size`. The static zstd
+  APIs come from the `experimental` feature of `zstd-safe` (already enabled in the workspace).
 - `ArchiveIndex::plan_reads(&TableSet, DictionaryNeeds) -> ReadPlan`: dictionary ranges plus one
   `StreamRead` per needed stream in ascending order, each with the prefix end of its last needed
   table (Part 1 §4.2.3: prefix ends cut decoded bytes 18-59% on multi-ERT streams).
@@ -3621,10 +3622,17 @@ Format facts to port exactly (C++ references in brackets):
   `num_bytes_read()`. A stepwise decode is `begin_stream(read, &mut decoder, buffer, &options) ->
   StreamReader` followed by `decode_stream_to(&mut reader, &mut decoder, target_size, &options)`
   calls: a resident or remote source is fetched whole up front, a local file is read in
-  `stream_chunk_size` chunks as decoding proceeds. `StreamReader` exposes `decoded()`,
-  `num_decoded_bytes()` (bytes decoded again after a restart included), `share()`,
-  `try_reclaim()`, `restart(&mut decoder, buffer)` (decode again from the start of the frame into
-  a new buffer, leaving the old one to whoever still shares it) and `finish()`.
+  `stream_chunk_size` chunks (at most the frame's length) as decoding proceeds, into a read chunk
+  that each thread keeps as a spare between streams, so it is zero-filled once per thread rather
+  than once per stream. `begin_retaining_stream(read, ranges, &mut decoder, buffer, &options)`
+  starts a stepwise decode that keeps only the decoded bytes of the stream `ranges`
+  (`StreamDecoder::begin_retaining`). `StreamReader` exposes `decoded()` (for a retaining reader,
+  only the kept bytes, back to back), `num_decoded_bytes()` (every byte decoded, kept or not,
+  including bytes decoded again after a restart), `share()`, `try_reclaim()`,
+  `continue_in(buffer)` (a retaining reader continues in a new buffer after a copy of the bytes
+  kept so far), `restart(&mut decoder, acquire_buffer)` (release the current buffer to whoever
+  still shares it, then decode again from the start of the frame, keeping every byte, into the
+  buffer `acquire_buffer` returns) and `finish()`.
 - `S3Source::new(client, runtime_handle, S3Location { bucket, key }, S3SourceConfig)`: rejects a
   current-thread runtime, issues `HeadObject` for the size; each read is one or more bounded
   `Range: bytes=a-b` GETs, blocking on the runtime (never call it from inside an async task). The
@@ -3835,13 +3843,14 @@ and with feature `s3` the module `clp_s_reader::s3` (`S3Source`, `S3Location`, `
    the stream's shared bytes, and `try_reclaim` the decode buffer to continue the same zstd
    session in place through the end of the demanded columns; if a table of the stream is still
    held elsewhere, so the bytes are still shared, or if the decode kept only the needed columns,
-   `restart` the decode from the start of the frame into a newly reserved buffer of the whole
-   planned prefix instead. Then `Table::load_after` (`Table::load` after a decode that kept only
-   the needed columns) and `TableScanner::resume` at the same window. Then `finish_window`; skip
-   windows with no selected row; otherwise
-   `extend_indices`, gather record ids / timestamps / indices for the selected rows, render JSON
-   with the bound template if needed (splitting a window into several batches once the buffer
-   exceeds `max_rendered_batch_size`), and deliver the `RecordBatch` (pull: `current()`; push:
+   `restart` the decode from the start of the frame into a buffer of the whole planned prefix
+   instead, reserved once the reader has released its current buffer. Then `Table::load_after`
+   (`Table::load` after a decode that kept only the needed columns) and `TableScanner::resume` at
+   the same window. Then `finish_window`; skip windows with no selected row; otherwise load the
+   rest of the dictionaries (step 4) if this is the first such window, `extend_indices`, gather
+   record ids / timestamps / indices for the selected rows, render JSON with the bound template if
+   needed (splitting a window into several batches once the buffer exceeds
+   `max_rendered_batch_size`), and deliver the `RecordBatch` (pull: `current()`; push:
    `PartialSink::consume`).
 8. **Top-k** (`LatestFirst`, D10): instead of delivering, compute each selected row's
    `LatestFirstKey`, render only rows that enter the heap (`write_rows`), keep their owned records;
@@ -3852,8 +3861,12 @@ and with feature `s3` the module `clp_s_reader::s3` (`S3Source`, `S3Location`, `
 Ownership: tables hold `Arc`s of their stream bytes, so a batch never outlives its storage; the
 driver keeps one `TableScanner`, one `StreamDecoder`, one `EvaluationScratch` and one
 `JsonRecordBuffer`, reused across tables and archives, plus the `StreamReader` of a stream decoded
-through leading columns until the stream is released. A restart holds two reservations of the
-stream until the old buffer's last slice drops. `tracing` spans `clp_s.open`, `clp_s.plan`,
+through leading columns until the stream is released. A restart releases the reader's buffer
+before reserving the new one, so the stream holds two reservations only while a table held
+elsewhere keeps the old buffer alive. Two buffers are not
+charged to the memory budget: the 256 KiB ring of each `StreamDecoder` (allocated on its first
+retaining decode), and the read chunk that each thread keeps for local-file stream reads (up to
+`stream_chunk_size`, for the thread's lifetime). `tracing` spans `clp_s.open`, `clp_s.plan`,
 `clp_s.scan` per archive, never per batch.
 
 #### 7.3 Built-in sinks
@@ -4141,11 +4154,13 @@ benchmark queries byte-identical, and every divergence in §10 and Part 1 §8.3 
 | 2 | `TextPattern::matches` matches prefix and suffix globs (`log_release*`) without splitting the pattern into segments | Query (`clp-s-query`) | lab4 0.97x on top of #1; others within noise |
 | 3 | An encoded-text probe first selects its candidate rows in one pass over the logtype words, against a bitset of the matching logtype ids offset by the smallest one, and then checks only those rows' variables | Search (`clp-s-search` filter kernel) | q1 0.97x, q2 0.96x, q3 0.96x, q3alt 0.97x; the kernel drops from 7.9% to about 3.4% of q2's samples |
 | 4 | Filter-first lazy table-tail decode: the last planned table of a stream is decoded only through its filter columns, and the rest of the table only once a window selects a row and the output needs it (§7.2 steps 5-7) | I/O, table and execution (`clp-s-io`, `clp-s-table`, `clp-s-exec`) | lab2 0.53x (count and Arrow), decoded bytes 17.1 → 9.1 GB, compressed input 297.6 → 250.6 MB; lab2 at 8 concurrent copies 88.8 → 43.5 ms per archive; lab4 0.96-1.00x and lab5 0.93x (Arrow); HDFS Arrow within +0.6% (noise); HDFS count mode 0.86-0.91x, because counts skip the timestamp column |
-| 5 | Retain-only filter-first decode: if the leading columns of #4 are all fixed-width and the needed ones take less than half of their bytes, the decode keeps only the tables before the last one and those columns, back to back in a buffer sized to them, and decodes every other byte into a 256 KiB ring that stays in the L2 cache; a selected row restarts the decode from the start of the frame | Format, I/O, table and execution (`clp-s-format`, `clp-s-io`, `clp-s-table`, `clp-s-exec`) | Arrow, ms per archive at 16 concurrent unpinned copies: lab2 83.2 → 50.0 (0.60x), labzero (`id: 987654321`) 78.5 → 47.9 (0.61x); single copy: labzero 0.96x, lab2 1.01x (most archives restart one 3.6-8.1 MB stream for their hits); lab4 and HDFS q2 within noise at both |
-| 6 | Streamed filter rows: when the last needed column of #5 holds one value per row, the decode stops at its first row and decodes its rows 4 windows at a time just before the scan evaluates them, reloading the table with them, so the filter reads them from the core's cache instead of from memory | Format, I/O, table and execution (`clp-s-format`, `clp-s-io`, `clp-s-table`, `clp-s-exec`) | Arrow, ms per archive at 16 concurrent unpinned copies: lab2 49.4 → 48.0 (0.97x), labzero 46.6 → 45.1 (0.97x); single copy: lab2 and labzero within noise (the reloads cost about what the cached reads save); lab4 and HDFS q2 within noise at both (they never stream) |
+| 5 | Local-file stream reads take their read chunk from a spare that each thread keeps, instead of allocating and zero-filling a new chunk per stream | I/O (`clp-s-io`) | Arrow, ms per archive at 1 and 16 concurrent unpinned copies: lab2, labzero (`id: 987654321`), lab4 and HDFS q2 within noise (-1.6% to +1.0%, with signs that disagree); a chunk is already clamped to its frame's compressed length, about 77 KB at the median, so the zero-fill saved is microseconds |
+| 6 | Lazy output dictionaries: the dictionaries that only output columns read are loaded once a window selects a row instead of when the scan starts, so archives without a match don't load them | Table and execution (`clp-s-table`, `clp-s-exec`) | Arrow, ms per archive: labzero 30.7 → 29.6 (0.96x) single copy and 83.5 → 79.0 (0.95x) at 16 concurrent unpinned copies; lab2, lab4 and HDFS q2 within noise (their hits or filters load the dictionaries anyway) |
+| 7 | Retain-only filter-first decode: if the leading columns of #4 are all fixed-width and the needed ones take less than half of their bytes, the decode keeps only the tables before the last one and those columns, back to back in a buffer sized to them, and decodes every other byte into a 256 KiB ring that stays in the L2 cache; a selected row restarts the decode from the start of the frame | Format, I/O, table and execution (`clp-s-format`, `clp-s-io`, `clp-s-table`, `clp-s-exec`) | Arrow, ms per archive at 16 concurrent unpinned copies: lab2 83.2 → 50.0 (0.60x), labzero 78.5 → 47.9 (0.61x); single copy: labzero 0.96x, lab2 1.01x (most archives restart one 3.6-8.1 MB stream for their hits); lab4 and HDFS q2 within noise at both |
+| 8 | Streamed filter rows: when the last needed column of #7 holds one value per row, the decode stops at its first row and decodes its rows 4 windows at a time just before the scan evaluates them, reloading the table with them, so the filter reads them from the core's cache instead of from memory | Format, I/O, table and execution (`clp-s-format`, `clp-s-io`, `clp-s-table`, `clp-s-exec`) | Arrow, ms per archive at 16 concurrent unpinned copies: lab2 49.4 → 48.0 (0.97x), labzero 46.6 → 45.1 (0.97x); single copy: lab2 1.00x, labzero 1.00-1.01x (the reloads cost about what the cached reads save); lab4 and HDFS q2 within noise at both (they never stream) |
 
-Cumulative, with Arrow output: HDFS q2 0.96x and q3alt 0.97x, lab2 0.53x, lab4 and lab5 about
-0.80x.
+Cumulative over rows 1-4, with Arrow output: HDFS q2 0.96x and q3alt 0.97x, lab2 0.53x, lab4 and
+lab5 about 0.80x.
 
 #### 16.3 Measured and not kept
 
@@ -4153,7 +4168,7 @@ Cumulative, with Arrow output: HDFS q2 0.96x and q3alt 0.97x, lab2 0.53x, lab4 a
 |---|---|---|
 | `mmap` of local archives instead of `pread` copies (prototyped through `ArchiveLocation::Memory`) | q2 0.983x, system time 1.95 → 1.09 ms per archive; lab2 1.00x | Missed its gate (≤ 0.97x, ≤ 0.8 ms of system time); a truncated file would raise SIGBUS. D5 stands |
 | A cheaper eager variable-offset check in `Table::load` (vectorized `check_variable_offsets`) | 1.010-1.015x (slower) | The pass is memory-bound; dropping it would save at most about 0.4 ms per archive and would report corrupt offsets late, so it stays eager |
-| Cache-resident streaming decode through a small ring instead of the whole stream | Decode only: equal single-threaded; at 8 copies +9% instead of +37% contention, at 16 1.58x instead of 2.44x | Kept as #5 for filter columns that are fixed-width and a minority of the leading columns. For a filter that reads most of the stream (HDFS's message column) it needs streaming evaluation over column-major tables (the output's timestamp column follows the message column). Gate before building that: a prototype with q2 at 8 copies ≤ 1.12x its single-copy time and single-copy ≤ 1.03x; not built |
+| Cache-resident streaming decode through a small ring instead of the whole stream | Decode only: equal single-threaded; at 8 copies +9% instead of +37% contention, at 16 1.58x instead of 2.44x | Kept as #7 for filter columns that are fixed-width and a minority of the leading columns. For a filter that reads most of the stream (HDFS's message column) it needs streaming evaluation over column-major tables (the output's timestamp column follows the message column). Gate before building that: a prototype with q2 at 8 copies ≤ 1.12x its single-copy time and single-copy ≤ 1.03x; not built |
 | Inlined `ByteReader` reads | lab4 0.993x | Within noise |
 | Transparent huge pages for decode buffers | No gain under contention | — |
 | Several archives per Spider task | Saves about 1.3 ms of worker CPU per task saved; end to end up to 4% on q1 and lab2 at 8 workers, nothing at 16 | Not adopted: each query task searches one archive, and its task index stays the archive's position ([streaming-search-integration-with-spider.md](streaming-search-integration-with-spider.md) §10) |
@@ -4175,8 +4190,9 @@ levers are cache-resident decoding (§16.3) and more cores.
 
 Plain Arrow responses, 607 HDFS and 65 LAB archives, one archive per Spider task, median ms;
 *before* is the reader at the start of this work with the old service intervals, *after* is
-everything in this section plus the service changes. Method, Presto and the Celery reference are in
-[prototyping-and-benchmark.md](prototyping-and-benchmark.md) Part 4.
+§16.2 rows 1-4 plus the service changes (rows 5-8 came later and are not included). Method,
+Presto and the Celery reference are in [prototyping-and-benchmark.md](prototyping-and-benchmark.md)
+Part 4.
 
 | Query | 8 workers: before → after | 16 workers: before → after |
 |---|---|---|
