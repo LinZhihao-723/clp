@@ -649,6 +649,7 @@ impl Scan {
     ///
     /// * [`ReadError::Resource`] if the scan's token is cancelled.
     /// * [`ReadError::Internal`] if the table being scanned is missing after its tail is loaded.
+    /// * Forwards [`Self::decode_window_rows`]'s return values on failure.
     /// * Forwards [`TableScanner::next_window`]'s return values on failure.
     /// * Forwards [`CompiledTableFilter::evaluate`]'s return values on failure.
     /// * Forwards [`Self::load_table_tail`]'s return values on failure.
@@ -659,6 +660,14 @@ impl Scan {
             let Some(table) = &mut self.table else {
                 return Ok(false);
             };
+            if table
+                .streamed
+                .is_some_and(|rows| rows.num_rows <= table.state.next_row())
+                && !table.state.is_finished()
+            {
+                self.decode_window_rows()?;
+                continue;
+            }
             let candidate = &self.candidates[table.candidate];
             self.cancellation_token.check()?;
             let Some(window) = self.scanner.next_window(&mut table.state)? else {
@@ -713,6 +722,7 @@ impl Scan {
     /// * [`ReadError::Internal`] if the table is missing from the directory.
     /// * Forwards [`TableBytes::new`]'s return values on failure.
     /// * Forwards [`TableBytes::new_prefix`]'s return values on failure.
+    /// * Forwards [`Table::load_column_rows`]'s return values on failure.
     /// * Forwards [`Table::load_columns`]'s return values on failure.
     /// * Forwards [`Table::load`]'s return values on failure.
     /// * Forwards [`Self::candidate_index`]'s return values on failure.
@@ -737,11 +747,25 @@ impl Scan {
             TableBytes::new(&stream.bytes, info)
         }
         .map_err(TableError::from)?;
-        let table = match &stream.retained_columns {
-            Some(columns) if stream.tables.as_slice().is_empty() => {
-                Table::load_columns(Arc::clone(tables), bytes, columns)?
+        let (table, streamed) = match &mut stream.retained {
+            Some(retained) if stream.tables.as_slice().is_empty() => {
+                match retained.streamed.take() {
+                    Some(rows) => (
+                        Table::load_column_rows(
+                            Arc::clone(tables),
+                            bytes,
+                            &retained.columns,
+                            rows.num_rows,
+                        )?,
+                        Some(rows),
+                    ),
+                    None => (
+                        Table::load_columns(Arc::clone(tables), bytes, &retained.columns)?,
+                        None,
+                    ),
+                }
             }
-            _ => Table::load(Arc::clone(tables), bytes)?,
+            _ => (Table::load(Arc::clone(tables), bytes)?, None),
         };
         let table = Arc::new(table);
         let candidate = self.candidate_index(ordinal)?;
@@ -761,6 +785,7 @@ impl Scan {
             state,
             candidate,
             template,
+            streamed,
         });
         self.stats.num_tables_scanned += 1;
         Ok(true)
@@ -768,7 +793,9 @@ impl Scan {
 
     /// Releases the current stream and decodes the next planned one: up to the end of its last
     /// table, or, if the scan reads only the leading columns of that table, up to the end of the
-    /// columns needed before any of its rows is selected.
+    /// columns needed before any of its rows is selected, or up to the first row of the last of
+    /// those columns if the decode keeps only them and that column is decoded as the scan reaches
+    /// its rows.
     ///
     /// # Returns
     ///
@@ -822,9 +849,7 @@ impl Scan {
             tables: read.tables.into_iter(),
             decoded_prefix_size: read.decoded_prefix_size,
             reader,
-            retained_columns: leading_columns
-                .and_then(|leading_columns| leading_columns.retained)
-                .map(|retained| retained.columns),
+            retained: leading_columns.and_then(|leading_columns| leading_columns.retained),
         });
         Ok(true)
     }
@@ -850,6 +875,7 @@ impl Scan {
             state,
             candidate,
             template,
+            ..
         } = self.table.take().ok_or_else(missing)?;
         let info = *state.table().info();
         let mut loaded_columns = state.table().loaded_columns();
@@ -860,7 +886,7 @@ impl Scan {
             (
                 stream.reader.take().ok_or_else(missing)?,
                 stream.decoded_prefix_size,
-                stream.retained_columns.take().is_some(),
+                stream.retained.take().is_some(),
             )
         };
         let tables = Arc::clone(self.archive.archive_tables());
@@ -899,7 +925,116 @@ impl Scan {
             state,
             candidate,
             template,
+            streamed: None,
         });
+        Ok(())
+    }
+
+    /// Decodes the last retained column of the current table through the rows of its next
+    /// [`NUM_STREAMED_WINDOWS`] windows, and reloads the table with them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// * [`ReadError::Internal`] if no table, stream or stream decode is in progress, or if the
+    ///   table's rows are not streamed.
+    /// * Forwards [`Self::reclaim_retained_buffer`]'s return values on failure.
+    /// * Forwards [`ArchiveStorage::decode_stream_to`]'s return values on failure.
+    /// * Forwards [`TableBytes::new_prefix`]'s return values on failure.
+    /// * Forwards [`Table::load_column_rows`]'s return values on failure.
+    fn decode_window_rows(&mut self) -> Result<(), ReadError> {
+        let missing = || ReadError::Internal("a streamed table has no stream decode".into());
+        let TableCursor {
+            state,
+            candidate,
+            template,
+            streamed,
+        } = self.table.take().ok_or_else(missing)?;
+        let mut streamed = streamed.ok_or_else(missing)?;
+        let info = *state.table().info();
+        let num_rows = state
+            .next_row()
+            .saturating_add(
+                self.archive
+                    .context()
+                    .config()
+                    .batch_num_rows
+                    .get()
+                    .saturating_mul(NUM_STREAMED_WINDOWS),
+            )
+            .min(info.num_rows);
+        let suspended = state.suspend();
+        self.reclaim_retained_buffer()?;
+        let options = self.stream_read_options();
+        let stream = self.stream.as_mut().ok_or_else(missing)?;
+        let (Some(reader), Some(retained)) = (&mut stream.reader, &stream.retained) else {
+            return Err(missing());
+        };
+        let storage = self.archive.storage();
+        let num_bytes_read_before = storage.num_bytes_read();
+        let num_decoded_bytes_before = reader.num_decoded_bytes();
+        let result = storage.decode_stream_to(
+            reader,
+            &mut self.decoder,
+            streamed.begin + u64::from(num_rows) * streamed.value_size,
+            &options,
+        );
+        self.stats.num_bytes_read += storage
+            .num_bytes_read()
+            .saturating_sub(num_bytes_read_before);
+        result?;
+        self.stats.num_decoded_bytes += reader
+            .num_decoded_bytes()
+            .saturating_sub(num_decoded_bytes_before);
+        let bytes = reader.share();
+        let table_bytes = TableBytes::new_prefix(&bytes, info).map_err(TableError::from)?;
+        stream.bytes = bytes;
+        let table = Table::load_column_rows(
+            Arc::clone(self.archive.archive_tables()),
+            table_bytes,
+            &retained.columns,
+            num_rows,
+        )?;
+        streamed.num_rows = num_rows;
+        self.table = Some(TableCursor {
+            state: self
+                .scanner
+                .resume_at_next_window(suspended, Arc::new(table)),
+            candidate,
+            template,
+            streamed: Some(streamed),
+        });
+        Ok(())
+    }
+
+    /// Drops the current stream's shared bytes and takes its decode buffer back, or, if a table of
+    /// the stream is still held elsewhere, continues the decode in a newly reserved buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// * [`ReadError::Internal`] if no stream decode that keeps only some columns is in progress.
+    /// * Forwards [`Self::acquire_stream_buffer`]'s return values on failure.
+    /// * Forwards [`StreamReader::continue_in`]'s return values on failure.
+    fn reclaim_retained_buffer(&mut self) -> Result<(), ReadError> {
+        let missing = || ReadError::Internal("no retained stream decode is in progress".into());
+        let stream = self.stream.as_mut().ok_or_else(missing)?;
+        stream.bytes = SharedBytes::new();
+        let (Some(reader), Some(retained)) = (&mut stream.reader, &stream.retained) else {
+            return Err(missing());
+        };
+        if reader.try_reclaim() {
+            return Ok(());
+        }
+        let size = retained.size;
+        let buffer = self.acquire_stream_buffer(size)?;
+        self.stream
+            .as_mut()
+            .and_then(|stream| stream.reader.as_mut())
+            .ok_or_else(missing)?
+            .continue_in(buffer)?;
         Ok(())
     }
 
@@ -1025,6 +1160,10 @@ impl std::fmt::Debug for Scan {
     }
 }
 
+/// The number of windows of a streamed column decoded at a time: their rows stay in the core's L2
+/// cache until the scan evaluates them, and the decode stops less often.
+const NUM_STREAMED_WINDOWS: u32 = 4;
+
 /// One candidate table of a scan.
 #[derive(Debug)]
 struct Candidate {
@@ -1148,8 +1287,9 @@ struct StreamCursor {
     /// columns.
     reader: Option<StreamReader>,
 
-    /// The columns of the last table that the decode keeps, if it keeps only them.
-    retained_columns: Option<ColumnSet>,
+    /// The bytes the decode keeps, if it keeps only the needed columns of the last table; the
+    /// rows it streams move to the last table's cursor once that table is started.
+    retained: Option<RetainedColumns>,
 }
 
 /// The leading columns of one table to decode.
@@ -1197,7 +1337,8 @@ impl LeadingColumns {
     }
 
     /// Decodes `reader` until it holds these columns, measuring them from the bytes as they are
-    /// decoded unless the decode keeps only the needed columns.
+    /// decoded unless the decode keeps only the needed columns, and then stopping at the first row
+    /// of the last of them if it is decoded as the scan reaches its rows.
     ///
     /// # Errors
     ///
@@ -1213,7 +1354,10 @@ impl LeadingColumns {
         options: &StreamReadOptions,
     ) -> Result<(), ReadError> {
         if let Some(retained) = &self.retained {
-            return Ok(storage.decode_stream_to(reader, decoder, retained.end, options)?);
+            let target = retained
+                .streamed
+                .map_or(retained.end, |streamed| streamed.begin);
+            return Ok(storage.decode_stream_to(reader, decoder, target, options)?);
         }
         let table_begin = usize::try_from(self.info.stream_offset).unwrap_or(usize::MAX);
         loop {
@@ -1247,6 +1391,10 @@ struct RetainedColumns {
 
     /// The end in the stream of the leading columns of the table that hold `columns`.
     end: u64,
+
+    /// The rows of the last of `columns`, if it holds one value per row: they are decoded as the
+    /// scan reaches them.
+    streamed: Option<StreamedRows>,
 }
 
 impl RetainedColumns {
@@ -1297,11 +1445,23 @@ impl RetainedColumns {
         if leading_size <= columns_size.saturating_mul(2) {
             return Ok(None);
         }
+        let streamed = columns.iter().last().and_then(|column| {
+            Some(StreamedRows {
+                begin: table_begin + column_ranges[column.get() as usize].start,
+                value_size: layout
+                    .columns()
+                    .get(column.get() as usize)?
+                    .encoding
+                    .value_size()?,
+                num_rows: 0,
+            })
+        });
         Ok(Some(Self {
             columns: columns.clone(),
             ranges,
             size: table_begin + columns_size,
             end: table_begin + leading_size,
+            streamed,
         }))
     }
 }
@@ -1316,6 +1476,22 @@ struct TableCursor {
 
     /// The template rendering the table's records, if JSON is needed.
     template: Option<Arc<JsonTemplate>>,
+
+    /// The rows of the last of the table's retained columns, if they are decoded as the scan
+    /// reaches them.
+    streamed: Option<StreamedRows>,
+}
+
+/// The rows of the last column of a retained decode, decoded a few windows at a time.
+#[derive(Clone, Copy, Debug)]
+struct StreamedRows {
+    /// The stream offset of the first row.
+    begin: u64,
+
+    value_size: u64,
+
+    /// The number of leading rows decoded.
+    num_rows: u32,
 }
 
 /// Reusable per-scan buffers of the delivered batch.
@@ -1354,6 +1530,8 @@ mod tests {
     use crate::ScanRequest;
     use crate::ScanStats;
 
+    const WINDOW_NUM_ROWS: u32 = 256;
+
     const ORDERS: [ResultOrder; 2] = [
         ResultOrder::Scan,
         ResultOrder::LatestFirst {
@@ -1383,7 +1561,7 @@ mod tests {
     /// * Forwards [`Archive::open`]'s return values on failure.
     fn open(name: &str, memory_budget_size: Option<u64>) -> anyhow::Result<Archive> {
         let config = ExecutionConfig {
-            batch_num_rows: NonZeroU32::new(256).expect("the window size is non-zero"),
+            batch_num_rows: NonZeroU32::new(WINDOW_NUM_ROWS).expect("the window size is non-zero"),
             stream_chunk_size: 4096,
             ..ExecutionConfig::default()
         };
@@ -1493,25 +1671,42 @@ mod tests {
     #[test]
     fn a_selected_row_restarts_a_retained_decode_and_resumes_its_scan() -> anyhow::Result<()> {
         const NAME: &str = "logs.ts-tables4k.clps";
-        const SEQ: i64 = 2000;
+        const SEQ_VALUE_SIZE: u64 = 8;
         let archive = open(NAME, None)?;
         let hit_table = archive.tables()[0];
-        let expected = records_with_seq(NAME, SEQ)?;
-        assert_eq!(expected.len(), 1);
-        for order in ORDERS {
-            let (_, without_hit) = scan(&archive, "seq: -1", OutputRequirements::json(), order)?;
-            let (records, with_hit) = scan(
-                &archive,
-                &format!("seq: {SEQ}"),
-                OutputRequirements::json(),
-                order,
-            )?;
-            assert_eq!(records, expected, "{order:?}");
-            assert_eq!(
-                with_hit.num_decoded_bytes - without_hit.num_decoded_bytes,
-                hit_table.uncompressed_size,
-                "{order:?}: the hit's stream is decoded again from its start"
-            );
+        let (all_records, _) = scan(&archive, "*", OutputRequirements::json(), ResultOrder::Scan)?;
+        let num_streamed_rows = WINDOW_NUM_ROWS * super::NUM_STREAMED_WINDOWS;
+        for seq in [2, 2000] {
+            let expected = records_with_seq(NAME, seq)?;
+            assert_eq!(expected.len(), 1);
+            let hit_row = all_records
+                .iter()
+                .position(|record| *record == expected[0])
+                .and_then(|row| u32::try_from(row).ok())
+                .filter(|row| *row < hit_table.num_rows)
+                .expect("the hit is a row of the first table");
+            let num_decoded_rows =
+                ((hit_row / num_streamed_rows + 1) * num_streamed_rows).min(hit_table.num_rows);
+            assert!(num_decoded_rows < hit_table.num_rows, "{seq}");
+            for order in ORDERS {
+                let (_, without_hit) =
+                    scan(&archive, "seq: -1", OutputRequirements::json(), order)?;
+                let (records, with_hit) = scan(
+                    &archive,
+                    &format!("seq: {seq}"),
+                    OutputRequirements::json(),
+                    order,
+                )?;
+                assert_eq!(records, expected, "{order:?} {seq}");
+                assert_eq!(
+                    with_hit.num_decoded_bytes + u64::from(hit_table.num_rows) * SEQ_VALUE_SIZE,
+                    without_hit.num_decoded_bytes
+                        + hit_table.uncompressed_size
+                        + u64::from(num_decoded_rows) * SEQ_VALUE_SIZE,
+                    "{order:?} {seq}: the stream is decoded through the windows of the hit, then \
+                     again from its start"
+                );
+            }
         }
         Ok(())
     }

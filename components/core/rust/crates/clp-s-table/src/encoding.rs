@@ -104,6 +104,27 @@ impl ColumnEncoding {
             Self::ClpString | Self::UnstructuredArray => None,
         }
     }
+
+    /// # Returns
+    ///
+    /// The number of bytes of each value in a column of this encoding if it holds one value per
+    /// row back to back, or `None` if a row also has bytes in a second region of the column, or if
+    /// rows vary in size.
+    #[must_use]
+    pub const fn value_size(self) -> Option<u64> {
+        match self {
+            Self::Int64
+            | Self::DeltaInt64
+            | Self::Float64
+            | Self::DictionaryFloat
+            | Self::VariableString => Some(8),
+            Self::Boolean => Some(1),
+            Self::FormattedFloat64
+            | Self::Timestamp
+            | Self::ClpString
+            | Self::UnstructuredArray => None,
+        }
+    }
 }
 
 #[cfg(test)]

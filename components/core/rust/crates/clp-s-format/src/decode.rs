@@ -494,6 +494,30 @@ impl StreamDecodeSession {
         }
     }
 
+    /// Continues the session in `buffer`, after a copy of the bytes it kept so far, and leaves its
+    /// current buffer to whoever still shares it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// * Forwards [`prepare_buffer`]'s return values on failure.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the session keeps every decoded byte.
+    pub fn continue_in(&mut self, mut buffer: PooledBuffer) -> Result<(), FormatError> {
+        let retained = self
+            .retained
+            .as_ref()
+            .expect("only a session that keeps some byte ranges can change its buffer");
+        prepare_buffer(&mut buffer, "retained stream bytes", retained.size())?;
+        buffer.as_mut_vec().extend_from_slice(self.decoded());
+        self.owned = Some(buffer);
+        self.shared = None;
+        Ok(())
+    }
+
     /// Finishes the session.
     ///
     /// # Returns
@@ -1368,6 +1392,7 @@ mod tests {
                     decoder.begin_retaining(&read, &retained, buffer(kept.len() as u64))?;
                 let mut chunks = frame.chunks(chunk_size);
                 let mut pending: &[u8] = &[];
+                let mut held = Vec::new();
                 for target in [
                     50,
                     RING_SIZE - 20,
@@ -1389,8 +1414,18 @@ mod tests {
                         kept_before(target).as_slice(),
                         "target {target}, {chunk_size}-byte chunks"
                     );
+                    held.push((target, session.share()));
+                    assert!(!session.try_reclaim(), "the shared bytes are alive");
+                    session.continue_in(buffer(kept.len() as u64))?;
                 }
                 assert_eq!(&session.finish()?[..], kept.as_slice());
+                for (target, shared) in held {
+                    assert_eq!(
+                        &shared[..],
+                        kept_before(target).as_slice(),
+                        "target {target}"
+                    );
+                }
             }
         }
         Ok(())

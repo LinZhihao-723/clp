@@ -58,6 +58,14 @@ impl TableScanState {
 
     /// # Returns
     ///
+    /// The first row of the next window.
+    #[must_use]
+    pub const fn next_row(&self) -> u32 {
+        self.next_row
+    }
+
+    /// # Returns
+    ///
     /// Whether the table lacks output columns of the scan, so a window with a selected row can be
     /// finished only after [`TableScanner::resume`] supplies them.
     #[must_use]
@@ -251,6 +259,49 @@ impl TableScanner {
             next_row,
             is_output_deferred: false,
         })
+    }
+
+    /// Resumes a suspended scan at its next window over `table`, the same table loaded with more
+    /// rows of its columns.
+    ///
+    /// # Returns
+    ///
+    /// The state of the scan.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `table` is another table.
+    #[must_use]
+    pub fn resume_at_next_window(
+        &self,
+        suspended: SuspendedTableScan,
+        table: Arc<Table>,
+    ) -> TableScanState {
+        assert_eq!(
+            table.info().ordinal,
+            suspended.ordinal,
+            "a scan resumes over the table it was suspended on"
+        );
+        let SuspendedTableScan {
+            demand,
+            output_only,
+            anchors,
+            scan_id,
+            next_row,
+            ..
+        } = suspended;
+        let is_output_deferred = output_only
+            .iter()
+            .any(|column| !table.is_column_loaded(column));
+        TableScanState {
+            table,
+            demand,
+            output_only,
+            anchors,
+            scan_id,
+            next_row,
+            is_output_deferred,
+        }
     }
 
     /// Decodes the evaluation columns of the next window of `state`; at most `batch_num_rows` rows

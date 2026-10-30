@@ -555,6 +555,22 @@ impl StreamReader {
         self.session.try_reclaim()
     }
 
+    /// Continues a decode begun by [`ArchiveStorage::begin_retaining_stream`] in `buffer`, after a
+    /// copy of the bytes it kept so far, and leaves the current buffer to whoever still shares it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// * Forwards [`StreamDecodeSession::continue_in`]'s return values on failure.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the reader keeps every decoded byte.
+    pub fn continue_in(&mut self, buffer: PooledBuffer) -> Result<(), StorageError> {
+        Ok(self.session.continue_in(buffer)?)
+    }
+
     /// Restarts the decode from the beginning of the frame into `buffer`, keeping every decoded
     /// byte, and leaves the current buffer to whoever still shares it.
     ///

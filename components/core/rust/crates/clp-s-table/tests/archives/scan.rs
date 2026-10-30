@@ -9,6 +9,7 @@ use anyhow::Context;
 use clp_s_format::DictionaryKind;
 use clp_s_format::DictionaryNeeds;
 use clp_s_format::NodeType;
+use clp_s_format::SharedBytes;
 use clp_s_format::TableBytes;
 use clp_s_format::TableInfo;
 use clp_s_format::TableOrdinal;
@@ -62,6 +63,21 @@ fn column_with(table: &Table, encoding: ColumnEncoding) -> ColumnIndex {
         .position(|spec| encoding == spec.encoding)
         .unwrap_or_else(|| panic!("the table has a {encoding:?} column"));
     ColumnIndex::new(u32::try_from(position).expect("few columns"))
+}
+
+/// # Returns
+///
+/// The values of `batch`, a window of an integer or delta-encoded integer column.
+///
+/// # Panics
+///
+/// Panics if `batch` holds another kind of column.
+fn integers(batch: ColumnBatch<'_>) -> Vec<i64> {
+    match batch {
+        ColumnBatch::Int64(values) => values.iter().map(|value| value.get()).collect(),
+        ColumnBatch::DeltaInt64(values) => values.to_vec(),
+        _ => panic!("the column holds integers"),
+    }
 }
 
 /// # Returns
@@ -236,6 +252,102 @@ fn scans_of_table_prefixes_resume_over_the_whole_table() -> anyhow::Result<()> {
             window.selected.select(window.columns.num_rows() - 1);
         }
         assert!(num_records_checked > 10, "{num_records_checked} records");
+    }
+    Ok(())
+}
+
+#[test]
+fn scans_of_column_rows_resume_over_more_rows() -> anyhow::Result<()> {
+    const WINDOW_NUM_ROWS: u32 = 64;
+    const VALUE_SIZE: usize = 8;
+    let archive = OpenedArchive::open(&fixture("logs.ts"))?;
+    let bytes = archive
+        .table_bytes()?
+        .into_iter()
+        .max_by_key(|bytes| bytes.info().num_rows)
+        .context("the archive has tables")?;
+    let table = Arc::new(Table::load(Arc::clone(&archive.tables), bytes.clone())?);
+    let layout = Arc::clone(table.layout());
+    let num_columns = layout.num_columns();
+    let delta = column_with(&table, ColumnEncoding::DeltaInt64);
+    let integer = column_with(&table, ColumnEncoding::Int64);
+    let info = TableInfo {
+        stream_offset: 0,
+        ..*bytes.info()
+    };
+    let column_ranges = layout
+        .leading_column_ranges(&info, integer.get() as usize + 1)?
+        .context("the leading columns are fixed-width")?;
+
+    for last in [delta, integer] {
+        let mut columns = ColumnSet::empty(num_columns);
+        columns.insert(delta);
+        columns.insert(last);
+        let demand = Arc::new(ColumnDemand::new(
+            columns.clone(),
+            ColumnSet::empty(num_columns),
+        ));
+        let mut expected = Vec::new();
+        scan_all(&table, Arc::clone(&demand), WINDOW_NUM_ROWS, |batch| {
+            for column in columns.iter() {
+                expected.push(integers(batch.column(column)?));
+            }
+            Ok(())
+        })?;
+
+        let mut compact = Vec::new();
+        for column in columns.iter() {
+            let range = &column_ranges[column.get() as usize];
+            compact.extend_from_slice(
+                &bytes.as_bytes()[usize::try_from(range.start)?..usize::try_from(range.end)?],
+            );
+        }
+        let rows_begin = compact.len() - info.num_rows as usize * VALUE_SIZE;
+        let compact = SharedBytes::from(compact);
+        let load = |num_rows: u32| -> anyhow::Result<Table> {
+            let prefix = compact.slice(..rows_begin + num_rows as usize * VALUE_SIZE);
+            Ok(Table::load_column_rows(
+                Arc::clone(&archive.tables),
+                TableBytes::new_prefix(&prefix, info)?,
+                &columns,
+                num_rows,
+            )?)
+        };
+
+        let mut scanner = TableScanner::new(NonZeroU32::new(WINDOW_NUM_ROWS).context("non-zero")?);
+        let mut state = scanner.start(Arc::new(load(0)?), Arc::clone(&demand));
+        let mut actual = Vec::new();
+        let mut num_loads = 0;
+        while !state.is_finished() {
+            let num_rows = state
+                .next_row()
+                .saturating_add(3 * WINDOW_NUM_ROWS)
+                .min(info.num_rows);
+            let suspended = state.suspend();
+            state = scanner.resume_at_next_window(suspended, Arc::new(load(num_rows)?));
+            num_loads += 1;
+            while state.next_row() < num_rows {
+                let window = scanner
+                    .next_window(&mut state)?
+                    .context("the loaded rows have windows")?;
+                for column in columns.iter() {
+                    actual.push(integers(window.columns.column(column)?));
+                }
+            }
+        }
+        assert!(num_loads > 3, "{num_loads} loads");
+        assert_eq!(actual, expected, "{last:?}");
+
+        let result = Table::load_column_rows(
+            Arc::clone(&archive.tables),
+            TableBytes::new_prefix(&compact.slice(..rows_begin + VALUE_SIZE), info)?,
+            &columns,
+            2,
+        );
+        assert!(
+            matches!(result, Err(TableError::ColumnTiling(_))),
+            "{last:?}: {result:?}"
+        );
     }
     Ok(())
 }

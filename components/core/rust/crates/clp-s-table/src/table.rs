@@ -150,23 +150,85 @@ impl Table {
             info.ordinal,
             LoadedColumns::default(),
         )?;
-        let num_columns = columns
+        Ok(Self::from_tiled_columns(
+            archive, layout, bytes, columns, tiled,
+        ))
+    }
+
+    /// Factory function.
+    ///
+    /// Loads `columns` like [`Self::load_columns`] from `bytes`, which hold only the first
+    /// `num_rows` rows of the last of those columns.
+    ///
+    /// # Returns
+    ///
+    /// The loaded table on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// * [`TableError::ColumnTiling`] if `bytes` is shorter than the rows of the last column.
+    /// * Forwards [`ArchiveTables::layout`]'s return values on failure.
+    /// * Forwards [`ColumnData::tile`]'s return values on failure.
+    ///
+    /// # Panics
+    ///
+    /// Panics if:
+    ///
+    /// * `columns` is empty, or was built for a layout with a different number of columns.
+    /// * the last column does not hold one value per row back to back (see
+    ///   [`ColumnEncoding::value_size`]).
+    /// * `num_rows` exceeds the number of rows of the table.
+    pub fn load_column_rows(
+        archive: Arc<ArchiveTables>,
+        bytes: TableBytes,
+        columns: &ColumnSet,
+        num_rows: u32,
+    ) -> Result<Self, TableError> {
+        let info = *bytes.info();
+        let layout = archive.layout(info.ordinal)?;
+        assert_eq!(
+            columns.num_columns(),
+            layout.num_columns(),
+            "the columns were selected from another layout"
+        );
+        assert!(
+            num_rows <= info.num_rows,
+            "the rows must be rows of the table"
+        );
+        let last = columns
             .iter()
             .last()
-            .map_or(0, |column| column.get() as usize + 1);
-        let mut loaded = vec![None; num_columns];
-        for (column, data) in columns.iter().zip(tiled.columns) {
-            loaded[column.get() as usize] = data;
-        }
-        Ok(Self {
-            archive,
-            layout,
-            bytes,
-            loaded: LoadedColumns {
-                columns: loaded,
-                size: tiled.size,
-            },
-        })
+            .expect("the columns must not be empty");
+        let specs = layout.columns();
+        let value_size = specs[last.get() as usize]
+            .encoding
+            .value_size()
+            .expect("the last column must hold one value per row back to back");
+        let size = bytes.as_bytes().len();
+        let rows_begin = usize::try_from(u64::from(num_rows) * value_size)
+            .ok()
+            .and_then(|rows_size| size.checked_sub(rows_size))
+            .ok_or(TableError::ColumnTiling(info.ordinal))?;
+        let mut tiled = ColumnData::tile(
+            columns
+                .iter()
+                .filter(|column| *column != last)
+                .map(|column| specs[column.get() as usize].encoding),
+            &bytes.as_bytes()[..rows_begin],
+            true,
+            info.num_rows,
+            info.ordinal,
+            LoadedColumns::default(),
+        )?;
+        tiled
+            .columns
+            .push(Some(ColumnData::Values(rows_begin..size)));
+        tiled.size = size;
+        Ok(Self::from_tiled_columns(
+            archive, layout, bytes, columns, tiled,
+        ))
     }
 
     /// # Returns
@@ -381,6 +443,38 @@ impl Table {
                 },
             ) => window_slice(self.bytes(), range, rows, self.info().ordinal),
             _ => Err(TableError::ColumnNotDecoded(column)),
+        }
+    }
+
+    /// Factory function.
+    ///
+    /// # Returns
+    ///
+    /// The table of `layout` over `bytes` with `tiled`, the columns of `columns` in buffer order,
+    /// placed at their column indices.
+    fn from_tiled_columns(
+        archive: Arc<ArchiveTables>,
+        layout: Arc<TableLayout>,
+        bytes: TableBytes,
+        columns: &ColumnSet,
+        tiled: LoadedColumns,
+    ) -> Self {
+        let num_columns = columns
+            .iter()
+            .last()
+            .map_or(0, |column| column.get() as usize + 1);
+        let mut loaded = vec![None; num_columns];
+        for (column, data) in columns.iter().zip(tiled.columns) {
+            loaded[column.get() as usize] = data;
+        }
+        Self {
+            archive,
+            layout,
+            bytes,
+            loaded: LoadedColumns {
+                columns: loaded,
+                size: tiled.size,
+            },
         }
     }
 }
