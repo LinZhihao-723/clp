@@ -81,7 +81,12 @@ impl StreamDecoder {
         read: &StreamRead,
         mut buffer: PooledBuffer,
     ) -> Result<SharedBytes, FormatError> {
-        let plan = DecodePlan::new(read, &mut buffer)?;
+        let plan = DecodePlan::new(read)?;
+        prepare_buffer(
+            &mut buffer,
+            "planned stream prefix",
+            read.decoded_prefix_size,
+        )?;
         let location = plan.location;
         let corrupt = |reason| FormatError::corrupt(location, reason);
         if 0 == plan.prefix_size {
@@ -146,7 +151,12 @@ impl StreamDecoder {
         read: &StreamRead,
         mut buffer: PooledBuffer,
     ) -> Result<StreamDecodeSession, FormatError> {
-        let plan = DecodePlan::new(read, &mut buffer)?;
+        let plan = DecodePlan::new(read)?;
+        prepare_buffer(
+            &mut buffer,
+            "planned stream prefix",
+            read.decoded_prefix_size,
+        )?;
         self.start(plan, buffer, None)
     }
 
@@ -162,7 +172,7 @@ impl StreamDecoder {
     /// Returns an error if:
     ///
     /// * [`FormatError::Resource`] if the decoder's ring cannot be allocated.
-    /// * Forwards [`DecodePlan::of`]'s return values on failure.
+    /// * Forwards [`DecodePlan::new`]'s return values on failure.
     /// * Forwards [`prepare_buffer`]'s return values on failure.
     /// * Forwards [`Self::start`]'s return values on failure.
     ///
@@ -176,7 +186,7 @@ impl StreamDecoder {
         retained: &[Range<u64>],
         mut buffer: PooledBuffer,
     ) -> Result<StreamDecodeSession, FormatError> {
-        let plan = DecodePlan::of(read)?;
+        let plan = DecodePlan::new(read)?;
         let retained = RetainedRanges::new(retained, plan.prefix_size);
         prepare_buffer(&mut buffer, "retained stream bytes", retained.size())?;
         if self.ring.is_empty() {
@@ -301,8 +311,11 @@ impl std::fmt::Debug for StreamDecoder {
 
 /// An in-progress decode of one planned stream into one pooled buffer.
 ///
-/// The session can stop at intermediate targets, lend out its decoded prefix through
-/// [`Self::share`], and continue once [`Self::try_reclaim`] takes the buffer back.
+/// The buffer holds every decoded byte, or, for a session begun by
+/// [`StreamDecoder::begin_retaining`], only the bytes of its retained ranges. The session can stop
+/// at intermediate targets, lend out its decoded bytes through [`Self::share`], and continue once
+/// [`Self::try_reclaim`] takes the buffer back, or, if it keeps only some byte ranges, in a new
+/// buffer through [`Self::continue_in`].
 #[derive(Debug)]
 pub struct StreamDecodeSession {
     session_id: u64,
@@ -369,7 +382,8 @@ impl StreamDecodeSession {
     /// bytes of the stream are decoded; a target equal to the planned prefix of a whole stream
     /// also waits for the end of the frame.
     ///
-    /// The decoder may run past an intermediate target by up to one block.
+    /// A session that keeps every decoded byte may run past an intermediate target by up to one
+    /// block; one that keeps only some byte ranges stops exactly at it.
     ///
     /// # Returns
     ///
@@ -838,25 +852,7 @@ struct DecodePlan {
 impl DecodePlan {
     /// Factory function.
     ///
-    /// Validates `read` and clears `buffer` for decoding its planned prefix.
-    ///
-    /// # Returns
-    ///
-    /// The plan on success.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if:
-    ///
-    /// * Forwards [`Self::of`]'s return values on failure.
-    /// * Forwards [`prepare_buffer`]'s return values on failure.
-    fn new(read: &StreamRead, buffer: &mut PooledBuffer) -> Result<Self, FormatError> {
-        let plan = Self::of(read)?;
-        prepare_buffer(buffer, "planned stream prefix", read.decoded_prefix_size)?;
-        Ok(plan)
-    }
-
-    /// Factory function.
+    /// Validates `read`.
     ///
     /// # Returns
     ///
@@ -867,7 +863,7 @@ impl DecodePlan {
     /// Returns an error if:
     ///
     /// * [`FormatError::Corrupt`] if the planned prefix is larger than the stream.
-    fn of(read: &StreamRead) -> Result<Self, FormatError> {
+    fn new(read: &StreamRead) -> Result<Self, FormatError> {
         let location = FormatLocation::PackedStream(read.stream.id);
         if read.decoded_prefix_size > read.stream.uncompressed_size {
             return Err(FormatError::corrupt(
@@ -973,8 +969,9 @@ struct RetainedRun {
     is_kept: bool,
 }
 
-/// A pooled vector whose writable region is capped at the planned prefix size, so zstd never
-/// decodes past the last needed table even when the pooled buffer is larger.
+/// A pooled vector whose writable region is capped at the planned prefix size, or, for a session
+/// that keeps only some byte ranges, at the end of the kept run being decoded, so zstd never
+/// decodes past them even when the pooled buffer is larger.
 struct PrefixBuffer<'vec> {
     vec: &'vec mut Vec<u8>,
     limit: usize,
@@ -989,7 +986,7 @@ impl<'vec> PrefixBuffer<'vec> {
     ///
     /// # Panics
     ///
-    /// Panics if `limit` exceeds the capacity of `vec` ([`DecodePlan::new`] checks it).
+    /// Panics if `limit` exceeds the capacity of `vec` ([`prepare_buffer`] checks it).
     fn new(vec: &'vec mut Vec<u8>, limit: usize) -> Self {
         assert!(
             limit <= vec.capacity(),
@@ -1022,9 +1019,6 @@ unsafe impl WriteBuf for PrefixBuffer<'_> {
     }
 }
 
-/// # Returns
-///
-/// The corruption reason for the zstd error `code`.
 /// Clears `buffer` for a decode of `output_size` bytes, `what` the decode writes into it.
 ///
 /// # Errors
@@ -1042,6 +1036,9 @@ fn prepare_buffer(
     FormatError::check_limit(what, output_size, vec.capacity() as u64)
 }
 
+/// # Returns
+///
+/// The corruption reason for the zstd error `code`.
 fn zstd_reason(code: zstd_safe::ErrorCode) -> CorruptionReason {
     CorruptionReason::Zstd(zstd_safe::get_error_name(code).into())
 }
