@@ -1494,6 +1494,8 @@ mod tests {
     use clp_s_query::Query;
     use clp_s_query::QueryOptions;
     use clp_s_resources::CancellationToken;
+    use clp_s_table::ColumnIndex;
+    use clp_s_table::ColumnSet;
 
     use crate::Archive;
     use crate::ArchiveId;
@@ -1592,8 +1594,8 @@ mod tests {
 
     /// # Returns
     ///
-    /// The JSON of the records of the fixture archive `name` whose `seq` is `seq`, found by a
-    /// scan that decodes every table in full, on success.
+    /// The JSON of the records of the fixture archive `name` whose integer `key` is `value`, found
+    /// by a scan that decodes every table in full, on success.
     ///
     /// # Errors
     ///
@@ -1601,14 +1603,14 @@ mod tests {
     ///
     /// * Forwards [`open`]'s return values on failure.
     /// * Forwards [`scan`]'s return values on failure.
-    fn records_with_seq(name: &str, seq: i64) -> anyhow::Result<Vec<String>> {
+    fn records_with(name: &str, key: &str, value: i64) -> anyhow::Result<Vec<String>> {
         let (records, _) = scan(
             &open(name, None)?,
             "*",
             OutputRequirements::json(),
             ResultOrder::Scan,
         )?;
-        let field = format!("\"seq\":{seq},");
+        let field = format!("\"{key}\":{value},");
         Ok(records
             .into_iter()
             .filter(|record| record.contains(&field))
@@ -1652,7 +1654,7 @@ mod tests {
         let (all_records, _) = scan(&archive, "*", OutputRequirements::json(), ResultOrder::Scan)?;
         let num_streamed_rows = WINDOW_NUM_ROWS * super::NUM_STREAMED_WINDOWS;
         for seq in [2, 2000] {
-            let expected = records_with_seq(NAME, seq)?;
+            let expected = records_with(NAME, "seq", seq)?;
             assert_eq!(expected.len(), 1);
             let hit_row = all_records
                 .iter()
@@ -1712,7 +1714,7 @@ mod tests {
                     OutputRequirements::json(),
                     order,
                 )?;
-                assert_eq!(records, records_with_seq(NAME, seq)?, "{order:?} {seq}");
+                assert_eq!(records, records_with(NAME, "seq", seq)?, "{order:?} {seq}");
                 assert_eq!(records.len(), 1, "{order:?} {seq}");
                 assert_eq!(
                     stats.num_decoded_bytes, without_hit.num_decoded_bytes,
@@ -1736,7 +1738,7 @@ mod tests {
             NAME,
             Some(last_table.stream_offset + last_table.uncompressed_size),
         )?;
-        let expected = records_with_seq(NAME, SEQ)?;
+        let expected = records_with(NAME, "seq", SEQ)?;
         assert_eq!(expected.len(), 1);
         for order in ORDERS {
             let (_, without_hit) = scan(&archive, "seq: -1", OutputRequirements::json(), order)?;
@@ -1757,32 +1759,128 @@ mod tests {
     }
 
     #[test]
-    fn scans_load_the_output_dictionaries_only_once_a_row_is_selected() -> anyhow::Result<()> {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/archives/logs.ts.clps");
-        let context = ReaderContext::builder().build()?;
-        let top_k = ResultOrder::LatestFirst {
-            limit: NonZeroU32::new(10).expect("the limit is non-zero"),
+    fn retained_filter_columns_without_one_value_per_row_are_loaded_whole() -> anyhow::Result<()> {
+        const NAME: &str = "floats.default.clps";
+        let last_table = *open(NAME, None)?
+            .tables()
+            .last()
+            .expect("the archive has tables");
+        let stream_size = last_table.stream_offset + last_table.uncompressed_size;
+        let below_stream = open(NAME, Some(stream_size - 1))?;
+        let stream = open(NAME, Some(stream_size))?;
+        assert!(
+            below_stream
+                .tables()
+                .iter()
+                .all(|info| info.stream_id == last_table.stream_id),
+            "the archive has one stream"
+        );
+        let mut earlier_hits = records_with(NAME, "id", 0)?;
+        earlier_hits.extend(records_with(NAME, "id", 1)?);
+        let last_hit = records_with(NAME, "id", 35)?;
+        assert_eq!((earlier_hits.len(), last_hit.len()), (2, 1));
+        for order in ORDERS {
+            let cases = [
+                (&below_stream, "f: -1", Vec::new()),
+                (&below_stream, "f: 1.5", earlier_hits.clone()),
+                (&stream, "f: 4.75", last_hit.clone()),
+            ];
+            for (archive, kql, expected) in cases {
+                let (records, _) = scan(archive, kql, OutputRequirements::json(), order)?;
+                assert_eq!(records, expected, "{order:?} {kql}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retained_decodes_keep_only_fixed_width_columns_under_half_of_their_bytes()
+    -> anyhow::Result<()> {
+        let plan = |name: &str, table: usize, columns: &[u32]| -> anyhow::Result<_> {
+            let archive = open(name, None)?;
+            let info = archive.tables()[table];
+            let layout = archive.archive_tables().layout(info.ordinal)?;
+            let mut set = ColumnSet::empty(layout.num_columns());
+            for column in columns {
+                set.insert(ColumnIndex::new(*column));
+            }
+            let planned = super::RetainedColumns::plan(&info, &layout, &set)?;
+            Ok((
+                info,
+                planned.map(|retained| {
+                    (
+                        retained.ranges,
+                        retained.size,
+                        retained.end,
+                        retained
+                            .streamed
+                            .map(|streamed| (streamed.begin, streamed.value_size)),
+                    )
+                }),
+            ))
         };
-        for order in [ResultOrder::Scan, top_k] {
+
+        let (info, planned) = plan("logs.ts.clps", 0, &[2])?;
+        let num_rows = u64::from(info.num_rows);
+        assert_eq!(
+            planned,
+            Some((
+                std::iter::once(24 * num_rows..32 * num_rows).collect::<Vec<_>>(),
+                8 * num_rows,
+                32 * num_rows,
+                Some((24 * num_rows, 8))
+            ))
+        );
+
+        let (info, planned) = plan("logs.ts.clps", 1, &[0, 5])?;
+        let (table_begin, num_rows) = (info.stream_offset, u64::from(info.num_rows));
+        assert!(0 < table_begin);
+        assert_eq!(
+            planned,
+            Some((
+                vec![
+                    0..table_begin + 8 * num_rows,
+                    table_begin + 48 * num_rows..table_begin + 56 * num_rows
+                ],
+                table_begin + 16 * num_rows,
+                table_begin + 56 * num_rows,
+                Some((table_begin + 48 * num_rows, 8))
+            ))
+        );
+
+        let (info, planned) = plan("floats.default.clps", 2, &[2])?;
+        let (table_begin, num_rows) = (info.stream_offset, u64::from(info.num_rows));
+        assert_eq!(
+            planned,
+            Some((
+                vec![
+                    0..table_begin,
+                    table_begin + 16 * num_rows..table_begin + 26 * num_rows
+                ],
+                table_begin + 10 * num_rows,
+                table_begin + 26 * num_rows,
+                None
+            ))
+        );
+
+        for (table, columns) in [(0, &[1][..]), (0, &[0, 2][..]), (1, &[7][..])] {
+            assert_eq!(
+                plan("logs.ts.clps", table, columns)?.1,
+                None,
+                "table {table} {columns:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scans_load_the_output_dictionaries_only_once_a_row_is_selected() -> anyhow::Result<()> {
+        for order in ORDERS {
             for (kql, num_expected_records) in [("seq: -1", 0), ("seq: 1", 1)] {
-                let archive = Archive::open(
-                    Arc::clone(&context),
-                    ArchiveId::from("logs.ts.clps"),
-                    ArchiveLocation::File(path.clone()),
-                )?;
-                let request = ScanRequest::builder()
-                    .query(Query::from_kql(kql, &QueryOptions::default())?)
-                    .outputs(OutputRequirements::json())
-                    .order(order)
-                    .build()?;
-                let mut scan = archive.scan(Arc::new(request), CancellationToken::new())?;
-                let mut num_records = 0;
-                while let Some(batch) = scan.next_batch()? {
-                    num_records += batch.num_records();
-                }
-                assert_eq!(num_records, num_expected_records, "{kql} {order:?}");
-                assert!(0 < scan.stats().num_rows_scanned, "{kql} {order:?}");
+                let archive = open("logs.ts.clps", None)?;
+                let (records, stats) = scan(&archive, kql, OutputRequirements::json(), order)?;
+                assert_eq!(records.len(), num_expected_records, "{kql} {order:?}");
+                assert!(0 < stats.num_rows_scanned, "{kql} {order:?}");
                 let dictionaries = archive.storage().dictionaries();
                 let is_loaded = 0 < num_expected_records;
                 assert_eq!(
