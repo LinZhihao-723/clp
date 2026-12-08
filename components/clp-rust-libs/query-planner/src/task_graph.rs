@@ -129,6 +129,46 @@ pub fn build_query_task_graph(
     Ok((graph, inputs.build()))
 }
 
+/// Builds the task graph that searches the selected archives of a search query job.
+///
+/// The timeline commit task is attached only if `commits_timeline` is set and the query's output
+/// has a timeline.
+///
+/// # Returns
+///
+/// [`None`] on success if there are no archives to search and no timeline is committed; otherwise,
+/// a tuple on success, containing:
+///
+/// * The constructed task graph.
+/// * The task graph's positional input.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`build_query_task_graph`]'s errors.
+pub fn build_plan(
+    input: &SearchPlanningInput,
+    archives_to_search: Vec<(ArchiveMetadata, ExecutionPolicy)>,
+    commits_timeline: bool,
+) -> Result<Option<(TaskGraph, TaskGraphInput)>, Error> {
+    let output = &input.query_job_config.output;
+    let commit_task = timeline_commit_task(output).filter(|_| commits_timeline);
+    // A timeline still needs a commit task to publish an empty result.
+    if archives_to_search.is_empty() && commit_task.is_none() {
+        return Ok(None);
+    }
+
+    build_query_task_graph(
+        input.query_job_id,
+        &input.query_job_config.query,
+        output,
+        archives_to_search,
+        commit_task,
+    )
+    .map(Some)
+}
+
 /// Builds the root graph of a search query job planned in Spider: a `query::plan_search` task that
 /// submits the search tasks as a child job, and the timeline commit task, if any.
 ///
@@ -187,6 +227,7 @@ mod tests {
     use clp_rust_utils::dataset::NonEmptyDatasetNames;
     use clp_rust_utils::job_config::Aggregation;
     use clp_rust_utils::job_config::NetworkOutput;
+    use clp_rust_utils::job_config::QueryJobConfig;
     use clp_rust_utils::job_config::QueryOutput;
     use clp_rust_utils::job_config::ResultsCacheOutput;
     use clp_rust_utils::job_config::SearchQuery;
@@ -197,6 +238,7 @@ mod tests {
     use non_empty_string::NonEmptyString;
     use spider_core::task::ExecutionPolicy;
 
+    use super::build_plan;
     use super::build_query_task_graph;
     use super::build_search_planning_task_graph;
     use super::timeline_commit_task;
@@ -314,24 +356,7 @@ mod tests {
             ),
             (QueryOutput::File {}, false),
         ] {
-            let input = SearchPlanningInput {
-                query_job_id: 42,
-                query_job_config: clp_rust_utils::job_config::QueryJobConfig {
-                    query: SearchQuery {
-                        datasets: NonEmptyDatasetNames::try_from(vec![DatasetName::default()])?,
-                        query_string: NonEmptyString::from_static_str("*NonDFS*"),
-                        time_range: TimeRange::new(Some(100), Some(300))?,
-                        ignore_case: true,
-                    },
-                    output,
-                },
-                job_creation_timestamp_millisecs: 1_700_000_000_000,
-                archive_selection_options: ArchiveSelectionOptions {
-                    archive_retention_period_millisecs: NonZeroU64::new(60_000),
-                    max_datasets_per_query: NonZeroUsize::new(10),
-                },
-                query_task_max_retry: 5,
-            };
+            let input = search_planning_input(output);
             let (graph, inputs) = build_search_planning_task_graph(&input)?;
 
             assert_eq!(graph.get_num_tasks(), 1);
@@ -360,5 +385,114 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn build_plan_commits_timeline_only_if_requested() -> anyhow::Result<()> {
+        let timeline_output = QueryOutput::ResultsCache(ResultsCacheOutput {
+            max_num_results: None,
+            aggregation: Some(Aggregation::CountByTime {
+                bucket_size_millisecs: PositiveI64::new(60_000).expect("60,000 is positive"),
+            }),
+        });
+        let archive = (
+            ArchiveMetadata {
+                uuid: "00000000-0000-0000-0000-000000000001".parse()?,
+                dataset: DatasetName::default(),
+                uncompressed_size: 1,
+                end_timestamp: 0,
+            },
+            ExecutionPolicy::default(),
+        );
+        for (output, archives_to_search, commits_timeline, expected_task_funcs, has_commit) in [
+            (
+                timeline_output.clone(),
+                vec![archive.clone()],
+                true,
+                Some(vec!["query::clp_s_search"]),
+                true,
+            ),
+            (
+                timeline_output.clone(),
+                vec![archive.clone()],
+                false,
+                Some(vec!["query::clp_s_search"]),
+                false,
+            ),
+            (
+                timeline_output.clone(),
+                vec![],
+                true,
+                Some(vec!["query::commit_timeline"]),
+                false,
+            ),
+            (timeline_output, vec![], false, None, false),
+            (
+                QueryOutput::File {},
+                vec![archive.clone()],
+                true,
+                Some(vec!["query::clp_s_search"]),
+                false,
+            ),
+            (
+                QueryOutput::File {},
+                vec![archive],
+                false,
+                Some(vec!["query::clp_s_search"]),
+                false,
+            ),
+            (QueryOutput::File {}, vec![], true, None, false),
+            (QueryOutput::File {}, vec![], false, None, false),
+        ] {
+            let input = search_planning_input(output);
+            let plan = build_plan(&input, archives_to_search, commits_timeline)?;
+
+            let task_funcs = plan.as_ref().map(|(graph, _)| {
+                (0..graph.get_num_tasks())
+                    .map(|task_index| {
+                        graph
+                            .get_task(task_index)
+                            .expect("the task index is in range")
+                            .get_tdl_context()
+                            .task_func
+                            .as_str()
+                    })
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(task_funcs, expected_task_funcs);
+            let commit = plan
+                .as_ref()
+                .and_then(|(graph, _)| graph.get_commit_task_descriptor());
+            assert_eq!(
+                commit,
+                timeline_commit_task(&input.query_job_config.output)
+                    .as_ref()
+                    .filter(|_| has_commit)
+            );
+        }
+        Ok(())
+    }
+
+    fn search_planning_input(output: QueryOutput) -> SearchPlanningInput {
+        SearchPlanningInput {
+            query_job_id: 42,
+            query_job_config: QueryJobConfig {
+                query: SearchQuery {
+                    datasets: NonEmptyDatasetNames::try_from(vec![DatasetName::default()])
+                        .expect("one dataset is non-empty"),
+                    query_string: NonEmptyString::from_static_str("*NonDFS*"),
+                    time_range: TimeRange::new(Some(100), Some(300))
+                        .expect("the time range is ordered"),
+                    ignore_case: true,
+                },
+                output,
+            },
+            job_creation_timestamp_millisecs: 1_700_000_000_000,
+            archive_selection_options: ArchiveSelectionOptions {
+                archive_retention_period_millisecs: NonZeroU64::new(60_000),
+                max_datasets_per_query: NonZeroUsize::new(10),
+            },
+            query_task_max_retry: 5,
+        }
     }
 }

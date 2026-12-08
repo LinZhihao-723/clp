@@ -10,8 +10,7 @@ use sqlx::MySqlPool;
 use crate::ArchiveSelectionOptions;
 use crate::Error;
 use crate::archive_selector::ArchiveSelector;
-use crate::task_graph::build_query_task_graph;
-use crate::task_graph::timeline_commit_task;
+use crate::task_graph::build_plan;
 
 /// The inputs for planning a search query job.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -38,36 +37,20 @@ pub struct SearchPlanningInput {
 /// ## Forwarded from calls
 ///
 /// * [`ArchiveSelector::select`]'s errors.
-/// * [`build_query_task_graph`]'s errors.
+/// * [`build_plan`]'s errors.
 pub async fn plan(
     db_pool: &MySqlPool,
     db_config: &Database,
     input: &SearchPlanningInput,
     commits_timeline: bool,
 ) -> Result<Option<(TaskGraph, TaskGraphInput)>, Error> {
-    let query = &input.query_job_config.query;
-    let output = &input.query_job_config.output;
     let archives_to_search =
         ArchiveSelector::new(db_pool, db_config, &input.archive_selection_options)
             .select(
-                query,
+                &input.query_job_config.query,
                 input.job_creation_timestamp_millisecs,
                 input.query_task_max_retry,
             )
             .await?;
-
-    let commit_task = timeline_commit_task(output).filter(|_| commits_timeline);
-    // A timeline still needs a commit task to publish an empty result.
-    if archives_to_search.is_empty() && commit_task.is_none() {
-        return Ok(None);
-    }
-
-    build_query_task_graph(
-        input.query_job_id,
-        query,
-        output,
-        archives_to_search,
-        commit_task,
-    )
-    .map(Some)
+    build_plan(input, archives_to_search, commits_timeline)
 }
