@@ -17,15 +17,34 @@ use spider_core::types::io::TaskGraphInput;
 use spider_core::types::io::TaskGraphInputBuilder;
 
 use crate::Error;
-use crate::job_handle::ArchiveMetadata;
+use crate::archive::ArchiveMetadata;
 
-/// Builds archive-search tasks and a final publication task for timeline queries.
-///
-/// For timeline queries with no archives, the graph contains a single regular
-/// `query::commit_timeline` task that publishes an empty timeline.
+/// Builds the `query::commit_timeline` termination task that publishes a query's timeline.
 ///
 /// Spider may accept cancellation while the commit task runs. Published timeline data must remain
 /// hidden unless the query job reaches its successful terminal state.
+///
+/// # Returns
+///
+/// The commit task if the query's output has a timeline, or [`None`] otherwise.
+pub fn timeline_commit_task(output: &QueryOutput) -> Option<TerminationTaskDescriptor> {
+    output.has_timeline().then(|| TerminationTaskDescriptor {
+        tdl_context: TdlContext {
+            package: CLP_TDL_PACKAGE_NAME.to_owned(),
+            task_func: "query::commit_timeline".to_owned(),
+        },
+        execution_policy: Some(ExecutionPolicy {
+            max_num_retry: 3,
+            max_num_instances: 1,
+            ..ExecutionPolicy::default()
+        }),
+    })
+}
+
+/// Builds archive-search tasks and an optional termination task that runs after all of them.
+///
+/// For a commit task with no archives, the graph contains the commit task as its single regular
+/// task.
 ///
 /// # Returns
 ///
@@ -44,27 +63,15 @@ use crate::job_handle::ArchiveMetadata;
 /// * [`TaskGraphInputBuilder::create_shared_input_payload`]'s errors.
 /// * [`TaskGraphInputBuilder::append_shared_task_input`]'s errors.
 /// * [`TaskGraphInputBuilder::append_task_input`]'s errors.
-pub(super) fn build_query_task_graph(
+pub fn build_query_task_graph(
     query_job_id: QueryJobId,
     query: &SearchQuery,
     output: &QueryOutput,
     archives_to_search: Vec<(ArchiveMetadata, ExecutionPolicy)>,
+    commit_task: Option<TerminationTaskDescriptor>,
 ) -> Result<(TaskGraph, TaskGraphInput), Error> {
-    // NOTE: Keep these names and the input order in sync with the TDL package definitions.
-    const CLP_TDL_PACKAGE_NAME: &str = "clp";
     const QUERY_TASK_FUNC: &str = "query::clp_s_search";
 
-    let commit_task = output.has_timeline().then(|| TerminationTaskDescriptor {
-        tdl_context: TdlContext {
-            package: CLP_TDL_PACKAGE_NAME.to_owned(),
-            task_func: "query::commit_timeline".to_owned(),
-        },
-        execution_policy: Some(ExecutionPolicy {
-            max_num_retry: 3,
-            max_num_instances: 1,
-            ..ExecutionPolicy::default()
-        }),
-    });
     if archives_to_search.is_empty()
         && let Some(commit_task) = commit_task
     {
@@ -121,6 +128,9 @@ pub(super) fn build_query_task_graph(
     Ok((graph, inputs.build()))
 }
 
+// NOTE: Keep the task names and the input orders in sync with the TDL package definitions.
+const CLP_TDL_PACKAGE_NAME: &str = "clp";
+
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU16;
@@ -140,7 +150,8 @@ mod tests {
     use spider_core::task::ExecutionPolicy;
 
     use super::build_query_task_graph;
-    use crate::job_handle::ArchiveMetadata;
+    use super::timeline_commit_task;
+    use crate::archive::ArchiveMetadata;
 
     #[test]
     fn commit_task_is_attached_only_for_count_by_time_output() -> anyhow::Result<()> {
@@ -190,6 +201,7 @@ mod tests {
                     },
                     ExecutionPolicy::default(),
                 )],
+                timeline_commit_task(&output),
             )?;
             let commit = graph.get_commit_task_descriptor();
             assert_eq!(commit.is_some(), has_commit);
@@ -221,7 +233,8 @@ mod tests {
                 bucket_size_millisecs: PositiveI64::new(60_000).expect("60,000 is positive"),
             }),
         });
-        let (graph, inputs) = build_query_task_graph(42, &query, &output, vec![])?;
+        let (graph, inputs) =
+            build_query_task_graph(42, &query, &output, vec![], timeline_commit_task(&output))?;
         assert_eq!(graph.get_num_tasks(), 1);
         assert_eq!(graph.get_commit_task_descriptor(), None);
         assert_eq!(inputs.get_positional_inputs(), &[]);

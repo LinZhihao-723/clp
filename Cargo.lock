@@ -3354,7 +3354,7 @@ dependencies = [
  "clap",
  "clp-rust-utils",
  "const_format",
- "non-empty-string",
+ "query-planner",
  "rmp-serde",
  "secrecy",
  "spider-client",
@@ -3365,6 +3365,20 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tracing",
+]
+
+[[package]]
+name = "query-planner"
+version = "0.13.1-dev"
+dependencies = [
+ "anyhow",
+ "clp-rust-utils",
+ "non-empty-string",
+ "serde",
+ "spider-core",
+ "sqlx",
+ "thiserror",
+ "tokio",
  "uuid",
 ]
 

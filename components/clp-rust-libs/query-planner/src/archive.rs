@@ -13,29 +13,29 @@ use sqlx::MySqlPool;
 
 use crate::Error;
 
-pub(super) const SEARCH_TIMEOUT_RATES: ArchiveTaskTimeoutRates = ArchiveTaskTimeoutRates {
+pub const SEARCH_TIMEOUT_RATES: ArchiveTaskTimeoutRates = ArchiveTaskTimeoutRates {
     soft_millisecs_per_mib: 10,
     hard_millisecs_per_mib: 2000,
 };
 
 /// Metadata for an archive in a dataset.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct ArchiveMetadata {
+pub struct ArchiveMetadata {
     /// The archive's UUID.
-    pub(super) uuid: ArchiveUuid,
+    pub uuid: ArchiveUuid,
 
     /// The archive's dataset.
-    pub(super) dataset: DatasetName,
+    pub dataset: DatasetName,
 
     /// The archive's uncompressed size in bytes.
-    pub(super) uncompressed_size: u64,
+    pub uncompressed_size: u64,
 
     /// The archive's end timestamp in Unix epoch milliseconds.
-    pub(super) end_timestamp: i64,
+    pub end_timestamp: i64,
 }
 
 /// Timeout rates in milliseconds per MiB of uncompressed archive data.
-pub(super) struct ArchiveTaskTimeoutRates {
+pub struct ArchiveTaskTimeoutRates {
     soft_millisecs_per_mib: u64,
     hard_millisecs_per_mib: u64,
 }
@@ -46,7 +46,7 @@ pub(super) struct ArchiveTaskTimeoutRates {
 ///
 /// * `'dataset_lifetime` - The lifetime of the borrowed dataset names.
 #[derive(Debug)]
-pub(super) struct NonEmptyDatasetNameSet<'dataset_lifetime> {
+pub struct NonEmptyDatasetNameSet<'dataset_lifetime> {
     names: HashSet<&'dataset_lifetime DatasetName>,
 }
 
@@ -54,14 +54,14 @@ impl<'dataset_lifetime> NonEmptyDatasetNameSet<'dataset_lifetime> {
     /// # Returns
     ///
     /// An iterator over the distinct dataset names.
-    pub(super) fn iter(&self) -> impl Iterator<Item = &'dataset_lifetime DatasetName> + '_ {
+    pub fn iter(&self) -> impl Iterator<Item = &'dataset_lifetime DatasetName> + '_ {
         self.names.iter().copied()
     }
 
     /// # Returns
     ///
     /// The number of distinct dataset names.
-    pub(super) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.names.len()
     }
 }
@@ -87,7 +87,7 @@ impl<'dataset_lifetime> From<&'dataset_lifetime NonEmptyDatasetNames>
 /// ## Forwarded from calls
 ///
 /// * [`sqlx::query::QueryScalar::fetch_one`]'s errors.
-pub(super) async fn ensure_datasets_exist(
+pub async fn ensure_datasets_exist(
     db_pool: &MySqlPool,
     db_config: &Database,
     datasets: &NonEmptyDatasetNameSet<'_>,
@@ -120,7 +120,7 @@ pub(super) async fn ensure_datasets_exist(
 /// # Returns
 ///
 /// The inclusive lower bound on archive end timestamps in Unix epoch milliseconds.
-pub(super) const fn retention_cutoff_millisecs(
+pub const fn retention_cutoff_millisecs(
     job_creation_timestamp_millisecs: i64,
     archive_retention_period_millisecs: NonZeroU64,
 ) -> i64 {
@@ -136,7 +136,7 @@ pub(super) const fn retention_cutoff_millisecs(
 /// # Returns
 ///
 /// The task's execution policy.
-pub(super) fn task_execution_policy(
+pub fn task_execution_policy(
     archive_uncompressed_size: u64,
     rates: &ArchiveTaskTimeoutRates,
     max_num_retry: u32,

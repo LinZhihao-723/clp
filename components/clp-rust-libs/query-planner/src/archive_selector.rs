@@ -14,20 +14,26 @@ use sqlx::MySqlPool;
 use sqlx::QueryBuilder;
 
 use crate::Error;
-use crate::job_handle::ArchiveMetadata;
-use crate::job_handle::ArchiveSelectionOptions;
-use crate::job_handle::archive::NonEmptyDatasetNameSet;
-use crate::job_handle::archive::SEARCH_TIMEOUT_RATES;
-use crate::job_handle::archive::ensure_datasets_exist;
-use crate::job_handle::archive::retention_cutoff_millisecs;
-use crate::job_handle::archive::task_execution_policy;
+use crate::archive::ArchiveMetadata;
+use crate::archive::NonEmptyDatasetNameSet;
+use crate::archive::SEARCH_TIMEOUT_RATES;
+use crate::archive::ensure_datasets_exist;
+use crate::archive::retention_cutoff_millisecs;
+use crate::archive::task_execution_policy;
+
+/// Options for selecting archives.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct ArchiveSelectionOptions {
+    pub archive_retention_period_millisecs: Option<std::num::NonZeroU64>,
+    pub max_datasets_per_query: Option<std::num::NonZeroUsize>,
+}
 
 /// Selects the archives a query job should search, and derives each one's task execution policy.
 ///
 /// # Type Parameters
 ///
 /// * `'context_lifetime` - The lifetime of the database resources and selection options.
-pub(super) struct ArchiveSelector<'context_lifetime> {
+pub struct ArchiveSelector<'context_lifetime> {
     db_pool: &'context_lifetime MySqlPool,
     db_config: &'context_lifetime Database,
     options: &'context_lifetime ArchiveSelectionOptions,
@@ -39,7 +45,7 @@ impl<'context_lifetime> ArchiveSelector<'context_lifetime> {
     /// # Returns
     ///
     /// A newly created [`ArchiveSelector`].
-    pub(super) const fn new(
+    pub const fn new(
         db_pool: &'context_lifetime MySqlPool,
         db_config: &'context_lifetime Database,
         options: &'context_lifetime ArchiveSelectionOptions,
@@ -73,7 +79,7 @@ impl<'context_lifetime> ArchiveSelector<'context_lifetime> {
     /// * [`Self::deduplicate_and_validate_requested_datasets`]'s errors.
     /// * [`ensure_datasets_exist`]'s errors.
     /// * [`Self::fetch_archives`]'s errors.
-    pub(super) async fn select(
+    pub async fn select(
         &self,
         query: &SearchQuery,
         job_creation_timestamp_millisecs: i64,
@@ -234,10 +240,10 @@ mod tests {
     use clp_rust_utils::job_config::TimeRange;
     use sqlx::mysql::MySqlPoolOptions;
 
+    use super::ArchiveSelectionOptions;
     use super::ArchiveSelector;
     use super::build_archive_query;
     use crate::Error;
-    use crate::job_handle::ArchiveSelectionOptions;
 
     #[tokio::test]
     async fn duplicate_requested_datasets_count_once_toward_max_datasets_per_query() {

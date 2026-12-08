@@ -1,8 +1,6 @@
 //! A handle and planning context for jobs submitted to Spider.
 
 use std::future::Future;
-use std::num::NonZeroU64;
-use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use clp_rust_utils::clp_config::package::config::Database;
@@ -97,16 +95,10 @@ pub struct SpiderOption {
     pub query_task_max_retry: u32,
 }
 
-/// Options for selecting archives.
-pub struct ArchiveSelectionOptions {
-    pub archive_retention_period_millisecs: Option<NonZeroU64>,
-    pub max_datasets_per_query: Option<NonZeroUsize>,
-}
-
 /// Resources shared by job planners.
 pub struct JobHandleContext {
     pub db_pool: MySqlPool,
     pub db_config: Database,
-    pub archive_selection_options: ArchiveSelectionOptions,
+    pub archive_selection_options: query_planner::ArchiveSelectionOptions,
     pub spider_option: SpiderOption,
 }

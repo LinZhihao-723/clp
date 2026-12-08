@@ -8,6 +8,7 @@ members = [
     "components/clp-rust-libs/clp-db",
     "components/clp-rust-libs/clp-db-macros",
     "components/clp-rust-libs/clp-rust-utils",
+    "components/clp-rust-libs/query-planner",
     "components/clp-rust-libs/query-result-listener",
     "components/clp-tdl-package",
     "components/compression-coordinator",
@@ -46,6 +47,7 @@ opentelemetry_sdk = { version = "0.32.1", features = ["metrics", "rt-tokio"] }
 paste = "1.0.15"
 pin-project-lite = "0.2.17"
 proc-macro2 = "1.0.107"
+query-planner = { path = "components/clp-rust-libs/query-planner" }
 query-result-listener = { path = "components/clp-rust-libs/query-result-listener" }
 quote = "1.0.47"
 regex = "1.13.1"

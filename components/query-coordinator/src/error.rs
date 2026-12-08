@@ -49,3 +49,16 @@ pub enum Error {
     #[error("number of tasks {0} exceeds `i32::MAX`")]
     TooManyTasks(usize),
 }
+
+impl From<query_planner::Error> for Error {
+    fn from(error: query_planner::Error) -> Self {
+        match error {
+            query_planner::Error::InvalidJobConfig(message) => Self::InvalidJobConfig(message),
+            query_planner::Error::Sqlx(error) => Self::Sqlx(error),
+            query_planner::Error::TaskGraph(error) => Self::TaskGraph(error),
+            query_planner::Error::TaskInputSerialization(error) => {
+                Self::TaskInputSerialization(error)
+            }
+        }
+    }
+}

@@ -47,7 +47,6 @@ use tonic::transport::Endpoint;
 
 use crate::Error;
 use crate::cancellation_monitor::CancellationMonitor;
-use crate::job_handle::ArchiveSelectionOptions;
 use crate::job_handle::JobHandle;
 use crate::job_handle::JobHandleContext;
 use crate::job_handle::SpiderOption;
@@ -136,7 +135,7 @@ impl Coordinator {
         let job_handle_context = Arc::new(JobHandleContext {
             db_pool: db_pool.clone(),
             db_config,
-            archive_selection_options: ArchiveSelectionOptions {
+            archive_selection_options: query_planner::ArchiveSelectionOptions {
                 archive_retention_period_millisecs: archive_output_config
                     .retention_period
                     .map(|period| period.saturating_mul(MILLISECS_PER_MINUTE)),
