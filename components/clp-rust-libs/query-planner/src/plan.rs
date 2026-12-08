@@ -14,7 +14,7 @@ use crate::task_graph::build_query_task_graph;
 use crate::task_graph::timeline_commit_task;
 
 /// The inputs for planning a search query job.
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct SearchPlanningInput {
     pub query_job_id: QueryJobId,
     pub query_job_config: QueryJobConfig,

@@ -10,3 +10,4 @@ pub use self::archive_selector::ArchiveSelectionOptions;
 pub use self::error::Error;
 pub use self::plan::SearchPlanningInput;
 pub use self::plan::plan;
+pub use self::task_graph::build_search_planning_task_graph;

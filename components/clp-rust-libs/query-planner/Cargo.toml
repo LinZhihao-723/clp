@@ -17,5 +17,6 @@ thiserror = { workspace = true }
 [dev-dependencies]
 anyhow = { workspace = true }
 non-empty-string = { workspace = true }
+rmp-serde = { workspace = true }
 tokio = { workspace = true, features = ["macros"] }
 uuid = { workspace = true }

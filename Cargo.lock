@@ -3375,6 +3375,7 @@ dependencies = [
  "anyhow",
  "clp-rust-utils",
  "non-empty-string",
+ "rmp-serde",
  "serde",
  "spider-core",
  "sqlx",

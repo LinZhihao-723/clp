@@ -17,6 +17,7 @@ use spider_core::types::io::TaskGraphInput;
 use spider_core::types::io::TaskGraphInputBuilder;
 
 use crate::Error;
+use crate::SearchPlanningInput;
 use crate::archive::ArchiveMetadata;
 
 /// Builds the `query::commit_timeline` termination task that publishes a query's timeline.
@@ -128,12 +129,59 @@ pub fn build_query_task_graph(
     Ok((graph, inputs.build()))
 }
 
+/// Builds the root graph of a search query job planned in Spider: a `query::plan_search` task that
+/// submits the search tasks as a child job, and the timeline commit task, if any.
+///
+/// # Returns
+///
+/// A tuple on success, containing:
+///
+/// * The constructed task graph.
+/// * The task graph's positional input.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`TaskGraph::new`]'s errors.
+/// * [`ValueTypeDescriptor::struct_from_name`]'s errors.
+/// * [`TaskGraph::insert_task`]'s errors.
+/// * [`TaskGraphInputBuilder::append_task_input`]'s errors.
+pub fn build_search_planning_task_graph(
+    input: &SearchPlanningInput,
+) -> Result<(TaskGraph, TaskGraphInput), Error> {
+    let mut graph = TaskGraph::new(timeline_commit_task(&input.query_job_config.output), None)?;
+    graph.insert_task(TaskDescriptor {
+        tdl_context: TdlContext {
+            package: CLP_TDL_PACKAGE_NAME.to_owned(),
+            task_func: "query::plan_search".to_owned(),
+        },
+        execution_policy: Some(ExecutionPolicy {
+            max_num_retry: input.query_task_max_retry,
+            max_num_instances: 1,
+            ..ExecutionPolicy::default()
+        }),
+        inputs: vec![DataTypeDescriptor::Value(
+            ValueTypeDescriptor::struct_from_name("SearchPlanningInput")?,
+        )],
+        outputs: vec![],
+        input_sources: None,
+        wait_for: Vec::new(),
+    })?;
+
+    let mut inputs = TaskGraphInputBuilder::new();
+    inputs.append_task_input(input)?;
+    Ok((graph, inputs.build()))
+}
+
 // NOTE: Keep the task names and the input orders in sync with the TDL package definitions.
 const CLP_TDL_PACKAGE_NAME: &str = "clp";
 
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU16;
+    use std::num::NonZeroU64;
+    use std::num::NonZeroUsize;
 
     use clp_rust_utils::dataset::DatasetName;
     use clp_rust_utils::dataset::NonEmptyDatasetNames;
@@ -150,7 +198,10 @@ mod tests {
     use spider_core::task::ExecutionPolicy;
 
     use super::build_query_task_graph;
+    use super::build_search_planning_task_graph;
     use super::timeline_commit_task;
+    use crate::ArchiveSelectionOptions;
+    use crate::SearchPlanningInput;
     use crate::archive::ArchiveMetadata;
 
     #[test]
@@ -245,6 +296,69 @@ mod tests {
         assert_eq!(commit.get_output_dep_indices(), &Vec::<usize>::new());
         assert_eq!(commit.get_execution_policy().max_num_retry, 3);
         assert_eq!(commit.get_execution_policy().max_num_instances, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn search_planning_graph_carries_its_input_to_one_planning_task() -> anyhow::Result<()> {
+        for (output, has_commit) in [
+            (
+                QueryOutput::ResultsCache(ResultsCacheOutput {
+                    max_num_results: None,
+                    aggregation: Some(Aggregation::CountByTime {
+                        bucket_size_millisecs: PositiveI64::new(60_000)
+                            .expect("60,000 is positive"),
+                    }),
+                }),
+                true,
+            ),
+            (QueryOutput::File {}, false),
+        ] {
+            let input = SearchPlanningInput {
+                query_job_id: 42,
+                query_job_config: clp_rust_utils::job_config::QueryJobConfig {
+                    query: SearchQuery {
+                        datasets: NonEmptyDatasetNames::try_from(vec![DatasetName::default()])?,
+                        query_string: NonEmptyString::from_static_str("*NonDFS*"),
+                        time_range: TimeRange::new(Some(100), Some(300))?,
+                        ignore_case: true,
+                    },
+                    output,
+                },
+                job_creation_timestamp_millisecs: 1_700_000_000_000,
+                archive_selection_options: ArchiveSelectionOptions {
+                    archive_retention_period_millisecs: NonZeroU64::new(60_000),
+                    max_datasets_per_query: NonZeroUsize::new(10),
+                },
+                query_task_max_retry: 5,
+            };
+            let (graph, inputs) = build_search_planning_task_graph(&input)?;
+
+            assert_eq!(graph.get_num_tasks(), 1);
+            let task = graph.get_task(0).expect("the graph contains one task");
+            assert_eq!(task.get_tdl_context().package, "clp");
+            assert_eq!(task.get_tdl_context().task_func, "query::plan_search");
+            assert_eq!(task.get_execution_policy().max_num_retry, 5);
+            assert_eq!(task.get_execution_policy().max_num_instances, 1);
+            assert_eq!(
+                graph.get_commit_task_descriptor(),
+                timeline_commit_task(&input.query_job_config.output).as_ref()
+            );
+            assert_eq!(graph.get_commit_task_descriptor().is_some(), has_commit);
+
+            let [spider_core::types::io::TaskGraphInputEntry::ValuePayload(payload)] =
+                inputs.get_positional_inputs()
+            else {
+                panic!(
+                    "expected one value payload, got {:?}",
+                    inputs.get_positional_inputs()
+                );
+            };
+            assert_eq!(
+                rmp_serde::from_slice::<SearchPlanningInput>(payload)?,
+                input
+            );
+        }
         Ok(())
     }
 }
