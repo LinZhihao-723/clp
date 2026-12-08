@@ -339,6 +339,7 @@ impl Coordinator {
         })?;
 
         let dispatched_job_ids: Vec<QueryJobId> = new_job_rows.iter().map(|row| row.id).collect();
+        self.stamp_dispatch_time(&dispatched_job_ids).await?;
         for job_row in new_job_rows {
             let job_id = job_row.id;
             let job_config: JobConfig = match rmp_serde::from_slice(&job_row.serialized_job_config)
@@ -449,6 +450,31 @@ impl Coordinator {
         }
         tx.commit().await?;
 
+        Ok(())
+    }
+
+    /// Benchmark-only: records a millisecond-precision `dispatch_time` for the fetched jobs before
+    /// any of them is planned or submitted.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`sqlx::query::Query::execute`]'s errors.
+    async fn stamp_dispatch_time(&self, job_ids: &[QueryJobId]) -> Result<(), Error> {
+        if job_ids.is_empty() {
+            return Ok(());
+        }
+        let mut query_builder = sqlx::QueryBuilder::<sqlx::MySql>::new(formatcp!(
+            "UPDATE `{table}` SET `dispatch_time` = CURRENT_TIMESTAMP(3) WHERE `id` IN (",
+            table = QUERY_JOBS_TABLE_NAME,
+        ));
+        let mut separated_ids = query_builder.separated(", ");
+        for job_id in job_ids {
+            separated_ids.push_bind(job_id);
+        }
+        query_builder.push(");");
+        query_builder.build().execute(&self.db_pool).await?;
         Ok(())
     }
 
