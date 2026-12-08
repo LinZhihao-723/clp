@@ -13,8 +13,23 @@ use spider_tdl::task;
 mod archive_input;
 mod commit;
 mod extract;
+mod plan;
 mod results_cache;
 mod search;
+
+#[task(name = "query::plan_search")]
+pub(crate) fn plan_search_task(
+    ctx: TaskContext,
+    input: query_planner::SearchPlanningInput,
+) -> Result<(), TdlError> {
+    crate::common::runtime()
+        .block_on(plan::plan_search(
+            &ctx,
+            crate::common::spider_task_executor_config(),
+            &input,
+        ))
+        .map_err(|error| TdlError::ExecutionError(format!("{error:#}")))
+}
 
 #[task(name = "query::clp_s_search")]
 pub(crate) fn clp_s_search_task(

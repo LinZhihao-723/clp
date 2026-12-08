@@ -16,6 +16,8 @@ documented below.
 
 ### Query
 
+* `query::plan_search`: Select the archives a search query should search and submit their search
+  tasks as a child job.
 * `query::clp_s_search`: Search a single archive using the `clp-s` engine.
 * `query::commit_timeline`: Merge per-archive timeline buckets in the results cache and publish
   the completed histogram after all archive tasks succeed.

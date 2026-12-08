@@ -1041,6 +1041,7 @@ dependencies = [
  "futures",
  "mongodb",
  "non-empty-string",
+ "query-planner",
  "rmp-serde",
  "secrecy",
  "serde",
