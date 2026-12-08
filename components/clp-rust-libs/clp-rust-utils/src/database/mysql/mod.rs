@@ -63,15 +63,27 @@ pub async fn create_clp_db_mysql_pool(
     credentials: &DatabaseCredentials,
     max_connections: u32,
 ) -> Result<sqlx::MySqlPool, crate::Error> {
-    let mysql_options = sqlx::mysql::MySqlConnectOptions::new()
+    Ok(sqlx::mysql::MySqlPoolOptions::new()
+        .max_connections(max_connections)
+        .connect_with(create_clp_db_mysql_connect_options(config, credentials))
+        .await?)
+}
+
+/// Creates the `MySQL` connection options for the CLP DB using the provided configuration and
+/// credentials.
+///
+/// # Returns
+///
+/// The newly created `MySQL` connection options.
+#[must_use]
+pub fn create_clp_db_mysql_connect_options(
+    config: &DatabaseConfig,
+    credentials: &DatabaseCredentials,
+) -> sqlx::mysql::MySqlConnectOptions {
+    sqlx::mysql::MySqlConnectOptions::new()
         .host(&config.host)
         .port(config.port)
         .database(&config.names.clp)
         .username(&credentials.user)
-        .password(credentials.password.expose_secret());
-
-    Ok(sqlx::mysql::MySqlPoolOptions::new()
-        .max_connections(max_connections)
-        .connect_with(mysql_options)
-        .await?)
+        .password(credentials.password.expose_secret())
 }

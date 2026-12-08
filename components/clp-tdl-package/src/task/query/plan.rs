@@ -62,7 +62,8 @@ pub(super) async fn plan_search(
 
 /// # Returns
 ///
-/// The process-wide CLP DB connection pool, created on first use, on success.
+/// The process-wide CLP DB connection pool, created on first use, on success. The pool holds one
+/// connection, which it keeps open while idle.
 ///
 /// # Errors
 ///
@@ -70,19 +71,25 @@ pub(super) async fn plan_search(
 ///
 /// * [`OnceCell::get_or_try_init`]'s errors, which are the initializer's errors.
 /// * [`db_credentials_from_env`]'s errors.
-/// * [`clp_rust_utils::database::mysql::create_clp_db_mysql_pool`]'s errors.
+/// * [`sqlx::mysql::MySqlPoolOptions::connect_with`]'s errors.
 async fn clp_db_pool(config: &SpiderTaskExecutorConfig) -> anyhow::Result<&'static MySqlPool> {
     static CLP_DB_POOL: OnceCell<MySqlPool> = OnceCell::const_new();
 
     CLP_DB_POOL
         .get_or_try_init(|| async {
-            clp_rust_utils::database::mysql::create_clp_db_mysql_pool(
-                &config.database,
-                &db_credentials_from_env()?,
-                1,
-            )
-            .await
-            .context("failed to create the CLP DB connection pool")
+            sqlx::mysql::MySqlPoolOptions::new()
+                .max_connections(1)
+                .min_connections(1)
+                .idle_timeout(None)
+                .max_lifetime(None)
+                .connect_with(
+                    clp_rust_utils::database::mysql::create_clp_db_mysql_connect_options(
+                        &config.database,
+                        &db_credentials_from_env()?,
+                    ),
+                )
+                .await
+                .context("failed to create the CLP DB connection pool")
         })
         .await
 }
