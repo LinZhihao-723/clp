@@ -157,7 +157,7 @@ pub fn build_search_planning_task_graph(
             task_func: "query::plan_search".to_owned(),
         },
         execution_policy: Some(ExecutionPolicy {
-            max_num_retry: input.query_task_max_retry,
+            max_num_retry: 0,
             max_num_instances: 1,
             ..ExecutionPolicy::default()
         }),
@@ -338,7 +338,7 @@ mod tests {
             let task = graph.get_task(0).expect("the graph contains one task");
             assert_eq!(task.get_tdl_context().package, "clp");
             assert_eq!(task.get_tdl_context().task_func, "query::plan_search");
-            assert_eq!(task.get_execution_policy().max_num_retry, 5);
+            assert_eq!(task.get_execution_policy().max_num_retry, 0);
             assert_eq!(task.get_execution_policy().max_num_instances, 1);
             assert_eq!(
                 graph.get_commit_task_descriptor(),
