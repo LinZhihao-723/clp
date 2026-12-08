@@ -26,16 +26,41 @@ pub async fn plan(
     query_job_config: QueryJobConfig,
     job_creation_timestamp_millisecs: i64,
 ) -> Result<Option<JobPlan>, Error> {
-    let input = query_planner::SearchPlanningInput {
-        query_job_id: job_id,
+    let input = context.create_search_planning_input(
+        job_id,
         query_job_config,
         job_creation_timestamp_millisecs,
-        archive_selection_options: context.archive_selection_options,
-        query_task_max_retry: context.spider_option.query_task_max_retry,
-    };
+    );
     Ok(
         query_planner::plan(&context.db_pool, &context.db_config, &input, true)
             .await?
             .map(|(graph, input)| JobPlan { graph, input }),
     )
+}
+
+/// Builds the root task graph of a job tree that selects the archives to search and submits the
+/// query task graph from within Spider.
+///
+/// # Returns
+///
+/// The root [`JobPlan`] on success.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`query_planner::build_search_planning_task_graph`]'s errors.
+pub fn plan_in_job_tree(
+    context: &JobHandleContext,
+    job_id: QueryJobId,
+    query_job_config: QueryJobConfig,
+    job_creation_timestamp_millisecs: i64,
+) -> Result<JobPlan, Error> {
+    let (graph, input) =
+        query_planner::build_search_planning_task_graph(&context.create_search_planning_input(
+            job_id,
+            query_job_config,
+            job_creation_timestamp_millisecs,
+        ))?;
+    Ok(JobPlan { graph, input })
 }

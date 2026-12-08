@@ -273,6 +273,7 @@ services:
       <<: *clp_telemetry_env_defaults
       CLP_DB_PASS: "${CLP_DB_PASS:?Please set a value.}"
       CLP_DB_USER: "${CLP_DB_USER:-clp-user}"
+      CLP_QUERY_PLANNING: "${CLP_QUERY_PLANNING:-coordinator}"
       OTEL_SERVICE_NAME: "query-coordinator"
       RUST_LOG: "${CLP_QUERY_COORDINATOR_LOGGING_LEVEL:-INFO}"
     volumes:

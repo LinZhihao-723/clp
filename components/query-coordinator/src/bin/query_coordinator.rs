@@ -30,6 +30,11 @@ async fn main() -> anyhow::Result<()> {
     })?;
 
     let database_credentials = read_database_credentials()?;
+    let is_job_tree_planning_enabled = read_job_tree_planning_flag()?;
+    tracing::info!(
+        is_job_tree_planning_enabled,
+        "Read the query planning mode."
+    );
 
     let coordinator_config = config.query_coordinator.ok_or_else(|| {
         tracing::error!("Query coordinator configuration is missing.");
@@ -55,6 +60,7 @@ async fn main() -> anyhow::Result<()> {
         &config.archive_output,
         db_pool,
         config.database,
+        is_job_tree_planning_enabled,
     )
     .await
     .inspect_err(|e| tracing::error!(error = % e, "Failed to create the query coordinator."))?;
@@ -98,6 +104,42 @@ fn read_database_credentials() -> anyhow::Result<package::credentials::Database>
             );
         })?,
     })
+}
+
+/// Reads the query planning mode from the `CLP_QUERY_PLANNING` environment variable, which is
+/// either `coordinator` (the default if unset) or `job-tree`.
+///
+/// # Returns
+///
+/// Whether search queries are planned in Spider job trees on success.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`anyhow::Error`] if the variable is set to a value other than `coordinator` or `job-tree`.
+///
+/// ## Forwarded from calls
+///
+/// * [`std::env::var`]'s errors, unless the variable is unset.
+fn read_job_tree_planning_flag() -> anyhow::Result<bool> {
+    const QUERY_PLANNING_ENV_VAR: &str = "CLP_QUERY_PLANNING";
+
+    match std::env::var(QUERY_PLANNING_ENV_VAR) {
+        Ok(value) if "job-tree" == value => Ok(true),
+        Ok(value) if "coordinator" == value => Ok(false),
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Ok(value) => {
+            tracing::error!(value, "Invalid `{QUERY_PLANNING_ENV_VAR}` value.");
+            Err(anyhow::anyhow!(
+                "`{QUERY_PLANNING_ENV_VAR}` must be `coordinator` or `job-tree`, got `{value}`"
+            ))
+        }
+        Err(e) => {
+            tracing::error!(error = % e, "Failed to read `{QUERY_PLANNING_ENV_VAR}`.");
+            Err(e.into())
+        }
+    }
 }
 
 /// Runs the coordinator until it returns or a shutdown signal arrives, then requests a graceful

@@ -59,6 +59,7 @@ pub struct Coordinator {
     spider_client: SpiderClient,
     db_pool: sqlx::MySqlPool,
     job_handle_context: Arc<JobHandleContext>,
+    is_job_tree_planning_enabled: bool,
     is_first_fetch: bool,
     job_polling_interval: Duration,
     cancellation_token: CancellationToken,
@@ -102,6 +103,7 @@ impl Coordinator {
         archive_output_config: &ArchiveOutputConfig,
         db_pool: sqlx::MySqlPool,
         db_config: DatabaseConfig,
+        is_job_tree_planning_enabled: bool,
     ) -> Result<(Self, CancellationToken), Error> {
         let max_concurrent_jobs = coordinator_config.max_concurrent_jobs.get();
         if max_concurrent_jobs > Semaphore::MAX_PERMITS {
@@ -164,6 +166,7 @@ impl Coordinator {
             spider_client,
             db_pool,
             job_handle_context,
+            is_job_tree_planning_enabled,
             is_first_fetch: true,
             job_polling_interval,
             cancellation_token: cancellation_token.clone(),
@@ -365,8 +368,18 @@ impl Coordinator {
 
             let job_handle = self.create_job_handle(job_id);
             let context = self.job_handle_context.clone();
+            let is_job_tree_planning_enabled = self.is_job_tree_planning_enabled;
             let plan = async move {
                 match job_config {
+                    JobConfig::Query(config) if is_job_tree_planning_enabled => {
+                        query::plan_in_job_tree(
+                            &context,
+                            job_id,
+                            config,
+                            job_row.job_creation_timestamp_millisecs,
+                        )
+                        .map(Some)
+                    }
                     JobConfig::Query(config) => {
                         query::plan(
                             context,

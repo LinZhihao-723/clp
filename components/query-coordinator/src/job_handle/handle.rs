@@ -102,3 +102,23 @@ pub struct JobHandleContext {
     pub archive_selection_options: query_planner::ArchiveSelectionOptions,
     pub spider_option: SpiderOption,
 }
+
+impl JobHandleContext {
+    /// # Returns
+    ///
+    /// The input for planning the given search query job with this context's planning options.
+    pub const fn create_search_planning_input(
+        &self,
+        job_id: QueryJobId,
+        query_job_config: clp_rust_utils::job_config::QueryJobConfig,
+        job_creation_timestamp_millisecs: i64,
+    ) -> query_planner::SearchPlanningInput {
+        query_planner::SearchPlanningInput {
+            query_job_id: job_id,
+            query_job_config,
+            job_creation_timestamp_millisecs,
+            archive_selection_options: self.archive_selection_options,
+            query_task_max_retry: self.spider_option.query_task_max_retry,
+        }
+    }
+}
