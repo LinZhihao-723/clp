@@ -9,6 +9,7 @@ use spider_core::job::JobState;
 use spider_core::task::TaskGraph;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
+use spider_core::types::id::SubmissionToken;
 use spider_core::types::io::TaskGraphInput;
 
 use super::JobOutcome;
@@ -21,14 +22,22 @@ impl SpiderJobSubmitter for SpiderClient {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`SpiderClient::submit_job`]'s errors.
-    async fn submit_job(
+    /// * [`SpiderClient::submit_and_start_job`]'s errors.
+    async fn submit_and_start_job(
         &self,
         resource_group_id: ResourceGroupId,
         graph: &TaskGraph,
         input: &TaskGraphInput,
     ) -> Result<JobId, Error> {
-        Ok(Self::submit_job(self, resource_group_id, graph, input).await?)
+        let submitted_job = Self::submit_and_start_job(
+            self,
+            resource_group_id,
+            graph,
+            input,
+            SubmissionToken::generate(),
+        )
+        .await?;
+        Ok(submitted_job.job_id)
     }
 
     /// # Errors
@@ -36,18 +45,11 @@ impl SpiderJobSubmitter for SpiderClient {
     /// ## Forwarded from calls
     ///
     /// * [`SpiderClient::get_job_state`]'s errors.
-    /// * [`SpiderClient::start_job`]'s errors, as [`Error::SpiderClient`], except
-    ///   [`ClientError::InvalidJobState`], after which the method still polls for a terminal state.
-    async fn run_job_to_completion(
+    async fn wait_for_completion(
         &self,
         spider_job_id: JobId,
         poll_interval: Duration,
     ) -> Result<JobOutcome, Error> {
-        match self.start_job(spider_job_id).await {
-            Ok(_) | Err(ClientError::InvalidJobState(_)) => {}
-            Err(error) => return Err(error.into()),
-        }
-
         let terminal_state = loop {
             let state = self.get_job_state(spider_job_id).await?;
             if state.is_terminal() {
@@ -75,6 +77,25 @@ impl SpiderJobSubmitter for SpiderClient {
             JobState::Cancelled => JobOutcome::Cancelled,
             _ => unreachable!("a terminal Spider state must have a terminal outcome"),
         })
+    }
+
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`SpiderJobSubmitter::wait_for_completion`]'s errors.
+    /// * [`SpiderClient::start_job`]'s errors, as [`Error::SpiderClient`], except
+    ///   [`ClientError::InvalidJobState`], after which the method still polls for a terminal state.
+    async fn run_job_to_completion(
+        &self,
+        spider_job_id: JobId,
+        poll_interval: Duration,
+    ) -> Result<JobOutcome, Error> {
+        match self.start_job(spider_job_id).await {
+            Ok(_) | Err(ClientError::InvalidJobState(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+        SpiderJobSubmitter::wait_for_completion(self, spider_job_id, poll_interval).await
     }
 
     /// # Errors

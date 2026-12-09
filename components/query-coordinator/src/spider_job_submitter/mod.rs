@@ -28,11 +28,11 @@ pub enum JobOutcome {
 /// Drives CLP jobs on a Spider (Huntsman) cluster.
 #[async_trait]
 pub trait SpiderJobSubmitter: Clone + Send + Sync + 'static {
-    /// Registers a job with Spider without starting it.
+    /// Registers and starts a job with Spider in one request.
     ///
     /// # Parameters
     ///
-    /// * `resource_group_id` - The Spider resource group to register the job under.
+    /// * `resource_group_id` - The Spider resource group to submit the job under.
     /// * `graph` - The job's task graph.
     /// * `input` - The job's positional task inputs.
     ///
@@ -43,12 +43,32 @@ pub trait SpiderJobSubmitter: Clone + Send + Sync + 'static {
     /// # Errors
     ///
     /// Implementations document their errors.
-    async fn submit_job(
+    async fn submit_and_start_job(
         &self,
         resource_group_id: ResourceGroupId,
         graph: &TaskGraph,
         input: &TaskGraphInput,
     ) -> Result<JobId, Error>;
+
+    /// Waits until the already started job identified by `spider_job_id` reaches a terminal state.
+    ///
+    /// # Parameters
+    ///
+    /// * `spider_job_id` - The job to wait on.
+    /// * `poll_interval` - The delay after each non-terminal job-state poll.
+    ///
+    /// # Returns
+    ///
+    /// The job's terminal outcome on success.
+    ///
+    /// # Errors
+    ///
+    /// Implementations document their errors.
+    async fn wait_for_completion(
+        &self,
+        spider_job_id: JobId,
+        poll_interval: Duration,
+    ) -> Result<JobOutcome, Error>;
 
     /// Idempotently starts the job identified by `spider_job_id` (only if it hasn't already been
     /// started) and waits until it reaches a terminal state.

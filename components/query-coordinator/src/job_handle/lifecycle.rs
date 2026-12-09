@@ -60,7 +60,8 @@ impl JobLifecycle {
     /// * `plan`'s errors.
     /// * [`Self::terminate`]'s errors, when there is no work to submit.
     /// * [`Self::submit`]'s errors.
-    /// * [`Self::to_completion`]'s errors.
+    /// * [`SpiderJobSubmitter::wait_for_completion`]'s errors.
+    /// * [`Self::complete`]'s errors.
     pub(super) async fn run<
         SubmitterType: SpiderJobSubmitter,
         PlanFutureType: Future<Output = Result<Option<JobPlan>, Error>> + Send,
@@ -77,7 +78,10 @@ impl JobLifecycle {
                 return self.terminate(JobOutcome::Succeeded).await;
             };
             let spider_job_id = self.submit(submitter, resource_group_id, job_plan).await?;
-            self.to_completion(submitter, spider_job_id).await
+            let outcome = submitter
+                .wait_for_completion(spider_job_id, self.poll_interval)
+                .await?;
+            self.complete(spider_job_id, outcome).await
         }
         .await;
         if let Err(error) = &result {
@@ -118,11 +122,12 @@ impl JobLifecycle {
         result
     }
 
-    /// Registers a task graph with Spider and persists the job's running state.
+    /// Submits and starts a task graph on Spider and persists the job's running state.
     ///
     /// Persists the graph's regular task count, excluding separate termination tasks.
     ///
-    /// If persisting the running state fails, makes a best-effort request to cancel the Spider job.
+    /// If persisting the running state fails, makes a best-effort request to cancel the already
+    /// running Spider job.
     ///
     /// # Type Parameters
     ///
@@ -136,7 +141,7 @@ impl JobLifecycle {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`SpiderJobSubmitter::submit_job`]'s errors.
+    /// * [`SpiderJobSubmitter::submit_and_start_job`]'s errors.
     /// * [`Self::start`]'s errors.
     /// * [`i32::try_from`]'s errors, as [`Error::TooManyTasks`], if the number of regular tasks in
     ///   the graph exceeds [`i32::MAX`].
@@ -149,7 +154,7 @@ impl JobLifecycle {
         let num_tasks = job_plan.graph.get_num_tasks();
         let num_tasks = i32::try_from(num_tasks).map_err(|_| Error::TooManyTasks(num_tasks))?;
         let spider_job_id = submitter
-            .submit_job(resource_group_id, &job_plan.graph, &job_plan.input)
+            .submit_and_start_job(resource_group_id, &job_plan.graph, &job_plan.input)
             .await?;
         drop(job_plan);
         tracing::info!(
@@ -184,7 +189,7 @@ impl JobLifecycle {
     /// ## Forwarded from calls
     ///
     /// * [`SpiderJobSubmitter::run_job_to_completion`]'s errors.
-    /// * [`Self::terminate`]'s errors.
+    /// * [`Self::complete`]'s errors.
     async fn to_completion<SubmitterType: SpiderJobSubmitter>(
         &self,
         submitter: &SubmitterType,
@@ -193,7 +198,17 @@ impl JobLifecycle {
         let outcome = submitter
             .run_job_to_completion(spider_job_id, self.poll_interval)
             .await?;
+        self.complete(spider_job_id, outcome).await
+    }
 
+    /// Logs the Spider job's terminal outcome and persists it.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Self::terminate`]'s errors.
+    async fn complete(&self, spider_job_id: SpiderJobId, outcome: JobOutcome) -> Result<(), Error> {
         tracing::info!(
             job_id = % self.job_id,
             spider_job_id = % spider_job_id,
@@ -300,8 +315,7 @@ impl JobLifecycle {
     /// Records the Spider job ID, regular task count, and start time, and moves the job from
     /// [`QueryJobStatus::Pending`] to [`QueryJobStatus::Running`] under a row lock.
     ///
-    /// Sets `dispatch_time` if the coordinator hasn't recorded it yet, so the dispatch marker is
-    /// persisted before Spider starts the job.
+    /// Sets `dispatch_time` if the coordinator hasn't recorded it yet.
     ///
     /// # Errors
     ///
@@ -543,7 +557,7 @@ mod tests {
 
     #[async_trait]
     impl SpiderJobSubmitter for FailingRegistrationSubmitter {
-        async fn submit_job(
+        async fn submit_and_start_job(
             &self,
             resource_group_id: ResourceGroupId,
             graph: &TaskGraph,
@@ -552,6 +566,14 @@ mod tests {
             assert_eq!(resource_group_id, RESOURCE_GROUP_ID);
             assert_eq!(graph.get_num_tasks(), 1);
             Err(ClientError::Transport(TRANSPORT_ERROR_MESSAGE.to_owned()).into())
+        }
+
+        async fn wait_for_completion(
+            &self,
+            _spider_job_id: SpiderJobId,
+            _poll_interval: Duration,
+        ) -> Result<JobOutcome, Error> {
+            panic!("registration failure leaves no Spider job to wait on");
         }
 
         async fn run_job_to_completion(
