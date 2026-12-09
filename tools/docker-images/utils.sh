@@ -36,7 +36,6 @@ build_clp_image() {
 
     build_cmd=(
         docker build
-        --pull
         --iidfile "$temp_iid_file"
         "$repo_root"
         --file "$dockerfile"
