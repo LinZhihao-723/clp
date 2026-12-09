@@ -8,8 +8,9 @@ vars:
   G_SPIDER_COMPOSE_CHECKSUM_FILE: "{{.G_BUILD_DIR}}/spider-compose.md5"
   G_SPIDER_COMPOSE_TASKFILE: "{{.ROOT_DIR}}/taskfiles/deployment/compose.yaml"
 
-  G_SPIDER_COMPOSE_IMAGE_REF: >-
-    ghcr.io/y-scope/spider/compose@sha256:e40c6945aa161ed981c751ea1d803308697d1e008dd054117ac94d6589d5a431
+  # Benchmark only: bundle the compose files of the local Spider commit that the Rust crates pin.
+  G_SPIDER_COMPOSE_GIT_DIR: "/home/lzh/dev/spider/.git"
+  G_SPIDER_COMPOSE_GIT_REV: "7449038706a51c05111402781095657fc27976ea"
 
 tasks:
   download-spider:
@@ -28,10 +29,12 @@ tasks:
           INCLUDE_PATTERNS: ["{{.OUTPUT_DIR}}"]
     cmds:
       - "rm -rf '{{.OUTPUT_DIR}}'"
+      - "mkdir -p '{{.OUTPUT_DIR}}'"
       - >-
-        "{{.G_ORAS_TOOLCHAIN_DIR}}/oras" pull
-        "{{.G_SPIDER_COMPOSE_IMAGE_REF}}"
-        --output "{{.OUTPUT_DIR}}"
+        git --git-dir="{{.G_SPIDER_COMPOSE_GIT_DIR}}" archive "{{.G_SPIDER_COMPOSE_GIT_REV}}"
+        tools/deployment/spider-compose
+        | tar --extract --directory "{{.OUTPUT_DIR}}" --strip-components 3
+        --exclude "tools/deployment/spider-compose/compose.local.yaml"
       # This command must be last
       - task: "utils:checksum:compute"
         vars:
