@@ -4121,7 +4121,7 @@ dependencies = [
 [[package]]
 name = "spider-client"
 version = "0.1.0-dev"
-source = "git+file:///home/lzh/dev/spider?rev=5cbf27c9ce1c518faae06ed230db8598b194dea5#5cbf27c9ce1c518faae06ed230db8598b194dea5"
+source = "git+file:///home/lzh/dev/spider?rev=8bfa1e0ca97c10c83dfa6a37ac4f86269a6263ab#8bfa1e0ca97c10c83dfa6a37ac4f86269a6263ab"
 dependencies = [
  "spider-core",
  "spider-proto-rust",
@@ -4134,7 +4134,7 @@ dependencies = [
 [[package]]
 name = "spider-core"
 version = "0.1.0-dev"
-source = "git+file:///home/lzh/dev/spider?rev=5cbf27c9ce1c518faae06ed230db8598b194dea5#5cbf27c9ce1c518faae06ed230db8598b194dea5"
+source = "git+file:///home/lzh/dev/spider?rev=8bfa1e0ca97c10c83dfa6a37ac4f86269a6263ab#8bfa1e0ca97c10c83dfa6a37ac4f86269a6263ab"
 dependencies = [
  "non-empty-string",
  "rand 0.9.5",
@@ -4154,7 +4154,7 @@ dependencies = [
 [[package]]
 name = "spider-derive"
 version = "0.1.0-dev"
-source = "git+file:///home/lzh/dev/spider?rev=5cbf27c9ce1c518faae06ed230db8598b194dea5#5cbf27c9ce1c518faae06ed230db8598b194dea5"
+source = "git+file:///home/lzh/dev/spider?rev=8bfa1e0ca97c10c83dfa6a37ac4f86269a6263ab#8bfa1e0ca97c10c83dfa6a37ac4f86269a6263ab"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4164,7 +4164,7 @@ dependencies = [
 [[package]]
 name = "spider-proto-rust"
 version = "0.1.0-dev"
-source = "git+file:///home/lzh/dev/spider?rev=5cbf27c9ce1c518faae06ed230db8598b194dea5#5cbf27c9ce1c518faae06ed230db8598b194dea5"
+source = "git+file:///home/lzh/dev/spider?rev=8bfa1e0ca97c10c83dfa6a37ac4f86269a6263ab#8bfa1e0ca97c10c83dfa6a37ac4f86269a6263ab"
 dependencies = [
  "prost",
  "spider-core",
@@ -4179,7 +4179,7 @@ dependencies = [
 [[package]]
 name = "spider-tdl"
 version = "0.1.0-dev"
-source = "git+file:///home/lzh/dev/spider?rev=5cbf27c9ce1c518faae06ed230db8598b194dea5#5cbf27c9ce1c518faae06ed230db8598b194dea5"
+source = "git+file:///home/lzh/dev/spider?rev=8bfa1e0ca97c10c83dfa6a37ac4f86269a6263ab#8bfa1e0ca97c10c83dfa6a37ac4f86269a6263ab"
 dependencies = [
  "const-str",
  "rmp-serde",
@@ -4193,7 +4193,7 @@ dependencies = [
 [[package]]
 name = "spider-tdl-derive"
 version = "0.1.0-dev"
-source = "git+file:///home/lzh/dev/spider?rev=5cbf27c9ce1c518faae06ed230db8598b194dea5#5cbf27c9ce1c518faae06ed230db8598b194dea5"
+source = "git+file:///home/lzh/dev/spider?rev=8bfa1e0ca97c10c83dfa6a37ac4f86269a6263ab#8bfa1e0ca97c10c83dfa6a37ac4f86269a6263ab"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4203,7 +4203,7 @@ dependencies = [
 [[package]]
 name = "spider-utils"
 version = "0.1.0-dev"
-source = "git+file:///home/lzh/dev/spider?rev=5cbf27c9ce1c518faae06ed230db8598b194dea5#5cbf27c9ce1c518faae06ed230db8598b194dea5"
+source = "git+file:///home/lzh/dev/spider?rev=8bfa1e0ca97c10c83dfa6a37ac4f86269a6263ab#8bfa1e0ca97c10c83dfa6a37ac4f86269a6263ab"
 dependencies = [
  "non-empty-string",
  "rand 0.9.5",

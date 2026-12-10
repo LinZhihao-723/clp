@@ -25,11 +25,11 @@ x-clp-spider-worker-env-defaults: &clp_spider_worker_env_defaults
 services:
   spider-scheduler:
     image: >-
-      ${SPIDER_SCHEDULER_IMAGE_REF:-spider-jobtree-bench/spider-scheduler:ep-5cbf27c9}
+      ${SPIDER_SCHEDULER_IMAGE_REF:-spider-jobtree-bench/spider-scheduler:ep-8bfa1e0c}
 
   spider-storage:
     image: >-
-      ${SPIDER_STORAGE_IMAGE_REF:-spider-jobtree-bench/spider-storage:ep-5cbf27c9}
+      ${SPIDER_STORAGE_IMAGE_REF:-spider-jobtree-bench/spider-storage:ep-8bfa1e0c}
 
   spider-worker:
     <<: *clp_spider_worker_defaults
