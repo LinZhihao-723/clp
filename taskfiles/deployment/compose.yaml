@@ -10,7 +10,7 @@ vars:
 
   # Benchmark only: bundle the compose files of the local Spider commit that the Rust crates pin.
   G_SPIDER_COMPOSE_GIT_DIR: "/home/lzh/dev/spider/.git"
-  G_SPIDER_COMPOSE_GIT_REV: "7449038706a51c05111402781095657fc27976ea"
+  G_SPIDER_COMPOSE_GIT_REV: "5cbf27c9ce1c518faae06ed230db8598b194dea5"
 
 tasks:
   download-spider:

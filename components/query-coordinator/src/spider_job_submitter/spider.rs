@@ -34,7 +34,7 @@ impl SpiderJobSubmitter for SpiderClient {
             resource_group_id,
             graph,
             input,
-            SubmissionToken::generate(),
+            &mut SubmissionToken::generate(),
         )
         .await?;
         Ok(submitted_job.job_id)
