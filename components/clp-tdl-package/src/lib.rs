@@ -5,7 +5,7 @@ mod task;
 
 use spider_tdl::TdlError;
 
-/// Initializes this package's process-global state.
+/// Initializes this package's process-global state and starts warming the CLP DB connection pool.
 ///
 /// # Errors
 ///
@@ -22,6 +22,7 @@ fn package_init() -> Result<(), TdlError> {
     common::init_stderr_tracing_subscriber().map_err(|e| {
         TdlError::ExecutionError(format!("failed to install the tracing subscriber: {e}"))
     })?;
+    task::query::warm_clp_db_pool();
     Ok(())
 }
 

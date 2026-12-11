@@ -17,6 +17,8 @@ mod plan;
 mod results_cache;
 mod search;
 
+pub use plan::warm_clp_db_pool;
+
 #[task(name = "query::plan_search")]
 pub(crate) fn plan_search_task(
     ctx: TaskContext,
