@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-ARG SPIDER_WORKER_IMAGE=spider-jobtree-bench/spider-worker:ep-8bfa1e0c
+ARG SPIDER_WORKER_IMAGE=spider-jobtree-bench/spider-worker:ep-e1a43655
 FROM ${SPIDER_WORKER_IMAGE}
 
 ARG SPIDER_TDL_PACKAGE_DIR=/opt/spider/packages
