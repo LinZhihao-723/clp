@@ -105,6 +105,7 @@ PositiveUnitFloat = Annotated[float, Field(ge=0, le=1)]
 # Specific types
 # TODO: Replace this with pydantic_extra_types.domain.DomainStr.
 DomainStr = NonEmptyStr
+HitRangeLimit = Annotated[int, Field(ge=1, le=64)]
 Port = Annotated[int, Field(gt=0, lt=2**16)]
 SerializablePath = Annotated[pathlib.Path, PlainSerializer(serialize_path)]
 ZstdCompressionLevel = Annotated[int, Field(ge=1, le=19)]
@@ -147,6 +148,24 @@ DatabaseEngineStr = Annotated[DatabaseEngine, StrEnumSerializer]
 class SpiderSchedulerPolicy(SnakeCaseStrEnum):
     ROUND_ROBIN = auto()
     RESOURCE_GROUP_ROUND_ROBIN = auto()
+
+
+class TopNBatchPolicy(SnakeCaseStrEnum):
+    ADAPTIVE = auto()
+    ALL_REMAINING = auto()
+
+
+TopNBatchPolicyStr = Annotated[TopNBatchPolicy, StrEnumSerializer]
+
+
+class TopNHitAggregators(SnakeCaseStrEnum):
+    NONE = auto()
+    MIN_SUM = auto()
+    CUTOFF = auto()
+    NTH_LARGEST = auto()
+
+
+TopNHitAggregatorsStr = Annotated[TopNHitAggregators, StrEnumSerializer]
 
 
 class QueryEngine(KebabCaseStrEnum):
@@ -960,7 +979,10 @@ class QueryCoordinator(BaseModel):
     query_task_max_retry: NonNegativeInt = 1
     result_polling_interval_millisecs: PositiveInt = 100
     termination_timeout_secs: PositiveInt = 30
+    top_n_batch_policy: TopNBatchPolicyStr = TopNBatchPolicy.ADAPTIVE
+    top_n_hit_aggregators: TopNHitAggregatorsStr = TopNHitAggregators.NONE
     top_n_initial_batch_size: PositiveInt = 4
+    top_n_max_hit_ranges: HitRangeLimit = 8
     # This field is loaded at runtime through `load_credentials_from_file`.
     resource_group_password: str | None = None
 

@@ -90,6 +90,33 @@ impl TimeRange {
         })
     }
 
+    /// Narrows the range to the timestamps that a top-N search's cutoff keeps.
+    ///
+    /// # Returns
+    ///
+    /// On success, the part of the range at or after `cutoff_timestamp_millisecs`, or the whole
+    /// range if the cutoff isn't positive. Such a cutoff keeps archives that end at 0, which may
+    /// not have a timestamp column to filter by.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Self::new`]'s errors.
+    pub fn narrow_to_cutoff(
+        self,
+        cutoff_timestamp_millisecs: i64,
+    ) -> Result<Self, ReversedTimeRangeError> {
+        if cutoff_timestamp_millisecs <= 0 {
+            return Ok(self);
+        }
+        Self::new(
+            self.begin_timestamp_millisecs
+                .max(Some(cutoff_timestamp_millisecs)),
+            self.end_timestamp_millisecs,
+        )
+    }
+
     #[must_use]
     pub const fn begin_timestamp_millisecs(&self) -> Option<i64> {
         self.begin_timestamp_millisecs
@@ -340,6 +367,25 @@ mod tests {
                 end_timestamp_millisecs: 1,
             })
         );
+    }
+
+    #[test]
+    fn narrow_to_cutoff_raises_the_lower_bound_to_a_positive_cutoff() -> anyhow::Result<()> {
+        for (begin, cutoff, expected_begin) in [
+            (None, 100, Some(100)),
+            (Some(90), 100, Some(100)),
+            (Some(110), 100, Some(110)),
+            (None, 0, None),
+            (None, -1, None),
+            (Some(-5), 0, Some(-5)),
+        ] {
+            assert_eq!(
+                TimeRange::new(begin, Some(150))?.narrow_to_cutoff(cutoff),
+                TimeRange::new(expected_begin, Some(150)),
+                "begin: {begin:?}, cutoff: {cutoff}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

@@ -6,6 +6,7 @@ use std::num::NonZeroU32;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
+use std::process::ExitStatus;
 use std::process::Stdio;
 
 use anyhow::Context;
@@ -198,6 +199,80 @@ pub(super) fn count_timeline(
         dataset.as_str(),
         bucket_size_millisecs,
     ))
+}
+
+/// Builds the clp-s command-line arguments of the `results-cache` output handler.
+///
+/// # Returns
+///
+/// The ordered clp-s arguments, which follow the search's arguments.
+pub(super) fn build_clp_s_results_cache_output_args(
+    results_cache: &ResultsCache,
+    max_num_results: Option<NonZeroU32>,
+    collection: &str,
+    dataset: &str,
+) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("results-cache"),
+        OsString::from("--uri"),
+        OsString::from(results_cache.uri().as_str()),
+        OsString::from("--collection"),
+        OsString::from(collection),
+    ];
+    if let Some(max_num_results) = max_num_results {
+        args.push(OsString::from("--max-num-results"));
+        args.push(OsString::from(max_num_results.to_string()));
+    }
+    args.extend([OsString::from("--dataset"), OsString::from(dataset)]);
+    args
+}
+
+/// Builds a clp-s command that selects the archive and the query to run on it.
+///
+/// # Returns
+///
+/// The query command, ready for the output handler's arguments.
+pub(super) fn build_clp_s_query_command(
+    clp_s_bin: &Path,
+    archive_descriptor: &ArchiveDescriptor,
+    query: &SearchQuery,
+) -> Command {
+    let mut command = archive_descriptor.clp_s_command(clp_s_bin, "s");
+    command.arg(query.query_string.as_str());
+    if let Some(begin_timestamp_millisecs) = query.time_range.begin_timestamp_millisecs() {
+        command
+            .arg("--tge")
+            .arg(begin_timestamp_millisecs.to_string());
+    }
+    if let Some(end_timestamp_millisecs) = query.time_range.end_timestamp_millisecs() {
+        command
+            .arg("--tle")
+            .arg(end_timestamp_millisecs.to_string());
+    }
+    if query.ignore_case {
+        command.arg("--ignore-case");
+    }
+    command
+}
+
+/// Checks that a clp-s process succeeded, and logs its status and stderr otherwise.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`anyhow::Error`] if `clp-s` didn't exit successfully (a non-zero exit code or termination by
+///   a signal).
+pub(super) fn ensure_clp_s_succeeded(status: ExitStatus, stderr: &str) -> anyhow::Result<()> {
+    if !status.success() {
+        tracing::error!(
+            status = status.code(),
+            stderr = % stderr,
+            "clp-s exited on failure."
+        );
+        anyhow::bail!("clp-s exited on error with status={status}");
+    }
+    Ok(())
 }
 
 /// The file that clp-s's `file` output handler writes one archive's query results to, staged under
@@ -431,32 +506,6 @@ fn build_clp_s_count_command(
     command
 }
 
-/// Builds the clp-s command-line arguments of the `results-cache` output handler.
-///
-/// # Returns
-///
-/// The ordered clp-s arguments, which follow the search's arguments.
-fn build_clp_s_results_cache_output_args(
-    results_cache: &ResultsCache,
-    max_num_results: Option<NonZeroU32>,
-    collection: &str,
-    dataset: &str,
-) -> Vec<OsString> {
-    let mut args = vec![
-        OsString::from("results-cache"),
-        OsString::from("--uri"),
-        OsString::from(results_cache.uri().as_str()),
-        OsString::from("--collection"),
-        OsString::from(collection),
-    ];
-    if let Some(max_num_results) = max_num_results {
-        args.push(OsString::from("--max-num-results"));
-        args.push(OsString::from(max_num_results.to_string()));
-    }
-    args.extend([OsString::from("--dataset"), OsString::from(dataset)]);
-    args
-}
-
 /// Builds the clp-s command-line arguments of the `network` output handler.
 ///
 /// # Returns
@@ -492,34 +541,6 @@ fn build_clp_s_file_output_args(results_file_path: &Path) -> Vec<OsString> {
     ]
 }
 
-/// Builds a clp-s command that selects the archive and the query to run on it.
-///
-/// # Returns
-///
-/// The query command, ready for the output handler's arguments.
-fn build_clp_s_query_command(
-    clp_s_bin: &Path,
-    archive_descriptor: &ArchiveDescriptor,
-    query: &SearchQuery,
-) -> Command {
-    let mut command = archive_descriptor.clp_s_command(clp_s_bin, "s");
-    command.arg(query.query_string.as_str());
-    if let Some(begin_timestamp_millisecs) = query.time_range.begin_timestamp_millisecs() {
-        command
-            .arg("--tge")
-            .arg(begin_timestamp_millisecs.to_string());
-    }
-    if let Some(end_timestamp_millisecs) = query.time_range.end_timestamp_millisecs() {
-        command
-            .arg("--tle")
-            .arg(end_timestamp_millisecs.to_string());
-    }
-    if query.ignore_case {
-        command.arg("--ignore-case");
-    }
-    command
-}
-
 /// Runs the clp-s search command, blocking until it exits.
 ///
 /// # Observability
@@ -529,15 +550,11 @@ fn build_clp_s_query_command(
 ///
 /// # Errors
 ///
-/// ## Returned directly
-///
-/// * [`anyhow::Error`] if `clp-s` doesn't exit successfully (a non-zero exit code or termination by
-///   a signal).
-///
 /// ## Forwarded from calls
 ///
 /// * [`Command::spawn`]'s errors.
 /// * [`std::process::Child::wait`]'s errors.
+/// * [`ensure_clp_s_succeeded`]'s errors.
 ///
 /// # Panics
 ///
@@ -581,15 +598,7 @@ fn run_clp_s_search(command: &mut Command) -> anyhow::Result<()> {
                 "Failed to wait for clp-s to exit."
             );
         })?;
-    if !status.success() {
-        tracing::error!(
-            status = status.code(),
-            stderr = % captured_stderr,
-            "clp-s exited on failure."
-        );
-        anyhow::bail!("clp-s exited on error with status={status}");
-    }
-    Ok(())
+    ensure_clp_s_succeeded(status, &captured_stderr)
 }
 
 #[cfg(test)]

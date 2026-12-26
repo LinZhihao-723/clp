@@ -34,9 +34,28 @@ batches, newest first, and stop when no remaining archive can change the result.
 * `query::launch_top_n_query_subtrees`: Start a top-N search: submit the first hit batch and, if
   the query requests a timeline, a child job that runs `query::count_timeline` on every selected
   archive.
+* `query::clp_s_top_n_search`: Search a single archive of a hit batch, instead of
+  `query::clp_s_search`, if `query_coordinator.top_n_hit_aggregators` is `min_sum`. The searches of
+  all batches share the minimum timestamp and the number of the hits they stored through two Spider
+  aggregators. Once at least N hits are counted, the minimum is a cutoff: archives that end before
+  it are skipped, and others are only searched from it on.
+* `query::clp_s_top_n_search_with_cutoff`: Like `query::clp_s_top_n_search`, but if the setting is
+  `cutoff`. Each search that stored hits reads the current top-N cutoff from the results cache, and
+  the searches share the latest one through a Spider aggregator. A second one sums up the numbers of
+  the hits they stored, for the task that finishes the batch.
+* `query::clp_s_top_n_search_with_hit_ranges`: Like `query::clp_s_top_n_search`, but if the setting
+  is `nth_largest`. Each search that stored hits reports them as at most
+  `query_coordinator.top_n_max_hit_ranges` ranges, each with its number of hits and their minimum
+  timestamp, to a Spider aggregator whose value is a cutoff: a bound for the timestamp of the Nth
+  newest hit. A second one sums up the numbers of the hits, for the task that finishes the batch.
 * `query::finish_hit_batch`: Run after every search in a hit batch succeeds. Read the current
   top-N cutoff from the results cache, drop the archives that can no longer contribute, and submit
-  the next hit batch if any archives remain. Return the CLP query job ID.
+  the next hit batch if any archives remain. This batch contains all of them if
+  `query_coordinator.top_n_batch_policy` is `all_remaining`. Return the CLP query job ID.
+* `query::finish_hit_batch_with_aggregators`: Like `query::finish_hit_batch`, but for a batch whose
+  searches share aggregators. The results cache is only read if the aggregators can't tell the
+  batch's progress: once at least N hits are counted, `min_sum` has no exact cutoff, and `cutoff`
+  has none if no search could read one. With `nth_largest`, it's never read.
 * `query::publish_hits`: Mark the search's hit table as complete in the results cache, so it can be
   read before the timeline finishes. It runs as the commit task of the first hit batch, after every
   batch of the hit search succeeds.

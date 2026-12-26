@@ -78,8 +78,8 @@ namespace {
  * to the reducer.
  * @param cli_args The command-line arguments carrying the output-handler options and optional
  * aggregator.
- * @param archive_id The ID of the archive being searched, used by the aggregation sinks to tag
- * emitted results.
+ * @param archive_reader The archive being searched. The aggregation sinks tag emitted results with
+ * its ID. Its log order determines whether result statistics can be printed.
  * @return A result containing the created output handler, with ownership transferred to the
  * caller, or an error code indicating the failure:
  * - clpp::ClppErrorCodeEnum::BadParam if the connection to the reducer fails, the reducer
@@ -88,7 +88,7 @@ namespace {
  * - clpp::ClppErrorCodeEnum::Failure if constructing the handler throws an exception.
  */
 [[nodiscard]] auto
-create_output_handler(CommandLineArguments const& cli_args, std::string_view archive_id)
+create_output_handler(CommandLineArguments const& cli_args, clp_s::ArchiveReader& archive_reader)
         -> ystdlib::error_handling::Result<std::unique_ptr<OutputHandler>>;
 
 /**
@@ -182,8 +182,10 @@ bool search_archive(
         std::shared_ptr<SearchTelemetrySpan> const& telemetry_span
 );
 
-auto create_output_handler(CommandLineArguments const& cli_args, std::string_view archive_id)
+auto
+create_output_handler(CommandLineArguments const& cli_args, clp_s::ArchiveReader& archive_reader)
         -> ystdlib::error_handling::Result<std::unique_ptr<OutputHandler>> {
+    auto const archive_id{archive_reader.get_archive_id()};
     try {
         auto const& aggregator{cli_args.get_aggregator()};
         return std::visit(
@@ -247,7 +249,12 @@ auto create_output_handler(CommandLineArguments const& cli_args, std::string_vie
                                         options.collection,
                                         options.batch_size,
                                         options.max_num_results,
-                                        options.dataset
+                                        options.dataset,
+                                        options.print_result_stats
+                                                && archive_reader.has_log_order(),
+                                        archive_reader.has_log_order()
+                                                ? options.max_num_result_ranges
+                                                : std::nullopt
                                 );
                             }
                             return clp_s::make_aggregation_output_handler(
@@ -364,7 +371,7 @@ auto handle_stats_queries(CommandLineArguments const& cli_args) -> int {
             SPDLOG_ERROR("Failed to open archive - {}", e.what());
             return 1;
         }
-        auto output_handler{create_output_handler(cli_args, archive_reader->get_archive_id())};
+        auto output_handler{create_output_handler(cli_args, *archive_reader)};
         if (output_handler.has_error()) {
             SPDLOG_ERROR("Failed to create output handler - {}", output_handler.error().message());
             return 2;
@@ -659,9 +666,7 @@ bool search_archive(
     }
     archive_reader->set_projection(projection);
 
-    auto output_handler{
-            create_output_handler(command_line_arguments, archive_reader->get_archive_id())
-    };
+    auto output_handler{create_output_handler(command_line_arguments, *archive_reader)};
     if (output_handler.has_error()) {
         record_error_and_log(
                 "output handler creation failed",

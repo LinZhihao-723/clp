@@ -174,8 +174,14 @@ data:
         .Values.clpConfig.query_coordinator.result_polling_interval_millisecs | int }}
       termination_timeout_secs: {{
         .Values.clpConfig.query_coordinator.termination_timeout_secs | int }}
+      top_n_batch_policy: {{
+        .Values.clpConfig.query_coordinator.top_n_batch_policy | quote }}
+      top_n_hit_aggregators: {{
+        .Values.clpConfig.query_coordinator.top_n_hit_aggregators | quote }}
       top_n_initial_batch_size: {{
         .Values.clpConfig.query_coordinator.top_n_initial_batch_size | toJson }}
+      top_n_max_hit_ranges: {{
+        .Values.clpConfig.query_coordinator.top_n_max_hit_ranges | toJson }}
     results_cache:
       db_name: {{ .Values.clpConfig.results_cache.db_name | quote }}
       host: "{{ include "clp.resultsCacheHost" . }}"

@@ -5,11 +5,14 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
+#include <iostream>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -25,6 +28,7 @@
 #include <mongocxx/exception/exception.hpp>
 #include <mongocxx/instance.hpp>
 #include <msgpack.hpp>
+#include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
 #include <clp/ErrorCode.hpp>
@@ -43,6 +47,36 @@ using std::string;
 using std::string_view;
 
 namespace clp_s {
+namespace {
+/**
+ * Splits results into ranges of equal size, except that the last one can be smaller.
+ *
+ * @param timestamps The timestamps of the results, at least one. Returns them in descending order.
+ * @param max_num_ranges
+ * @return A JSON array with the number and the minimum timestamp of the results in each range,
+ * ordered from the latest to the earliest results.
+ */
+[[nodiscard]] auto
+create_result_ranges(std::vector<epochtime_t>& timestamps, uint64_t max_num_ranges)
+        -> nlohmann::json;
+
+auto create_result_ranges(std::vector<epochtime_t>& timestamps, uint64_t max_num_ranges)
+        -> nlohmann::json {
+    std::ranges::sort(timestamps, std::ranges::greater{});
+    auto const num_results{timestamps.size()};
+    auto const range_size{((num_results - 1) / max_num_ranges) + 1};
+    auto ranges = nlohmann::json::array();
+    for (size_t begin_idx{0}; begin_idx < num_results; begin_idx += range_size) {
+        auto const num_range_results{std::min(range_size, num_results - begin_idx)};
+        ranges.push_back(
+                {{"num_results", num_range_results},
+                 {"min_timestamp", timestamps.at(begin_idx + num_range_results - 1)}}
+        );
+    }
+    return ranges;
+}
+}  // namespace
+
 auto FileOutputHandler::write(
         string_view message,
         epochtime_t timestamp,
@@ -310,12 +344,16 @@ ResultsCacheOutputHandler::ResultsCacheOutputHandler(
         uint64_t batch_size,
         std::optional<uint64_t> max_num_results,
         string_view dataset,
+        bool print_result_stats,
+        std::optional<uint64_t> max_num_result_ranges,
         bool should_output_timestamp
 )
         : ::clp_s::search::OutputHandler{should_output_timestamp, true},
           m_batch_size{batch_size},
           m_max_num_results{max_num_results},
-          m_dataset{dataset} {
+          m_dataset{dataset},
+          m_print_result_stats{print_result_stats},
+          m_max_num_result_ranges{max_num_result_ranges} {
     m_collection = connect_to_results_cache(uri, collection, m_client);
     m_insert_options.ordered(false);
     m_results.reserve(m_batch_size);
@@ -333,6 +371,27 @@ ErrorCode ResultsCacheOutputHandler::finish() {
 
     if (false == m_results.empty() && false == insert_results()) {
         return ErrorCodeFailureDbBulkWrite;
+    }
+
+    if (m_print_result_stats && 0 != m_num_results) {
+        nlohmann::json const result_stats{
+                {"num_results", m_num_results},
+                {"min_timestamp", m_min_timestamp}
+        };
+        std::cout << result_stats.dump() << '\n' << std::flush;
+        if (false == std::cout.good()) {
+            SPDLOG_ERROR("Failed to print the statistics of the results.");
+            return ErrorCodeErrno;
+        }
+    }
+    if (m_max_num_result_ranges.has_value() && false == m_result_timestamps.empty()) {
+        auto const ranges
+                = create_result_ranges(m_result_timestamps, m_max_num_result_ranges.value());
+        std::cout << ranges.dump() << '\n' << std::flush;
+        if (false == std::cout.good()) {
+            SPDLOG_ERROR("Failed to print the ranges of the results.");
+            return ErrorCodeErrno;
+        }
     }
     return ErrorCodeSuccess;
 }
@@ -376,6 +435,11 @@ auto ResultsCacheOutputHandler::write(
 }
 
 auto ResultsCacheOutputHandler::append_result(QueryResult result) -> ErrorCode {
+    ++m_num_results;
+    m_min_timestamp = std::min(m_min_timestamp, result.timestamp);
+    if (m_max_num_result_ranges.has_value()) {
+        m_result_timestamps.push_back(result.timestamp);
+    }
     try {
         m_results.emplace_back(
                 std::move(

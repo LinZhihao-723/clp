@@ -242,14 +242,18 @@ public:
             uint64_t batch_size,
             std::optional<uint64_t> max_num_results,
             std::string_view dataset,
+            bool print_result_stats,
+            std::optional<uint64_t> max_num_result_ranges,
             bool should_output_metadata = true
     );
 
     // Methods inherited from OutputHandler
     /**
-     * Flushes the output handler after all tables are searched.
+     * Flushes the output handler after all tables are searched, and then prints the statistics and
+     * the ranges of the results if requested.
      * @return ErrorCodeSuccess on success.
      * @return ErrorCodeFailureDbBulkWrite on failure to write results to the results cache.
+     * @return ErrorCodeErrno on failure to print the statistics or the ranges.
      */
     auto finish() -> ErrorCode override;
 
@@ -266,8 +270,8 @@ public:
 
 private:
     /**
-     * Converts a result to BSON and appends it to `m_results`. Flushes MongoDB batch when it
-     * reaches `m_batch_size` documents.
+     * Converts a result to BSON, appends it to `m_results`, and counts it in the printed
+     * statistics and ranges. Flushes MongoDB batch when it reaches `m_batch_size` documents.
      *
      * @return ErrorCodeSuccess on success.
      * @return ErrorCodeFailureDbBulkWrite if document construction or batch insertion fails.
@@ -288,6 +292,11 @@ private:
     uint64_t m_batch_size;
     std::optional<uint64_t> m_max_num_results;
     std::string m_dataset;
+    bool m_print_result_stats;
+    uint64_t m_num_results{0};
+    epochtime_t m_min_timestamp{cEpochTimeMax};
+    std::optional<uint64_t> m_max_num_result_ranges;
+    std::vector<epochtime_t> m_result_timestamps;
     std::priority_queue<
             std::unique_ptr<QueryResult>,
             std::vector<std::unique_ptr<QueryResult>>,

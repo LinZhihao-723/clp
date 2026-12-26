@@ -4,6 +4,7 @@ pub mod top_n;
 
 use serde::Deserialize;
 use serde::Serialize;
+use spider_core::task::ExecutionPolicy;
 use spider_core::task::TimeoutPolicy;
 
 use crate::archive::ArchiveUuid;
@@ -24,4 +25,17 @@ pub struct SelectedArchive {
 
     /// The timeout policy of the task that searches the archive.
     pub timeout_policy: TimeoutPolicy,
+}
+
+impl SelectedArchive {
+    /// # Returns
+    ///
+    /// The execution policy of a task that searches the archive.
+    fn execution_policy(&self, max_num_retry: u32) -> ExecutionPolicy {
+        ExecutionPolicy {
+            max_num_retry,
+            timeout_policy: self.timeout_policy.clone(),
+            ..ExecutionPolicy::default()
+        }
+    }
 }

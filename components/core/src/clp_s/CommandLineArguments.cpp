@@ -954,6 +954,19 @@ CommandLineArguments::parse_arguments(int argc, char const** argv) {
                     po::value<std::string>(
                         &results_cache_options.dataset)->value_name("DATASET"),
                     "The dataset name to include in each result document"
+            )(
+                    "print-result-stats",
+                    po::bool_switch(&results_cache_options.print_result_stats),
+                    "Print the number and the minimum timestamp (json) of the results written from"
+                    " each archive. Nothing is printed for an archive without results or without"
+                    " log order."
+            )(
+                    "print-result-ranges",
+                    po::value<uint64_t>()->value_name("MAX"),
+                    "Print the results written from each archive as at most MAX ranges of equal size"
+                    " (json), ordered from the latest to the earliest results. Each range has the"
+                    " number and the minimum timestamp of its results. Nothing is printed for an"
+                    " archive without results or without log order."
             );
 
             FileOutputHandlerOptions file_options{};
@@ -1395,6 +1408,15 @@ void CommandLineArguments::parse_results_cache_output_handler_options(
     }
     if (0 == results_cache_options.max_num_results) {
         throw std::invalid_argument("max-num-results cannot be 0.");
+    }
+
+    if (0 != parsed_options.count("print-result-ranges")) {
+        results_cache_options.max_num_result_ranges.emplace(
+                parsed_options["print-result-ranges"].as<uint64_t>()
+        );
+    }
+    if (0 == results_cache_options.max_num_result_ranges) {
+        throw std::invalid_argument("print-result-ranges cannot be 0.");
     }
 }
 

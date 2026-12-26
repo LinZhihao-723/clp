@@ -20,7 +20,6 @@
 //! * `CANCELLING` is non-terminal and is reachable only from `CANCEL_REQUESTED`.
 
 use std::future::Future;
-use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,6 +32,7 @@ use clp_rust_utils::job_config::JobConfig;
 use clp_rust_utils::job_config::QUERY_JOBS_TABLE_NAME;
 use clp_rust_utils::job_config::QueryJobId;
 use clp_rust_utils::job_config::QueryJobStatus;
+use clp_rust_utils::task_io::query::top_n::HitBatchOptions;
 use const_format::formatcp;
 use spider_client::SpiderClient;
 use spider_core::types::id::JobId as SpiderJobId;
@@ -139,13 +139,12 @@ impl Coordinator {
         let job_handle_context = Arc::new(JobHandleContext {
             clp_db: clp_db.clone(),
             results_cache: mongodb_client.database(&results_cache_config.db_name),
-            archive_selection_options: ArchiveSelectionOptions {
-                archive_retention_period_millisecs: archive_output_config
-                    .retention_period
-                    .map(|period| period.saturating_mul(MILLISECS_PER_MINUTE)),
-                max_datasets_per_query: coordinator_config.max_datasets_per_query,
-            },
+            archive_selection_options: ArchiveSelectionOptions::new(
+                archive_output_config,
+                coordinator_config,
+            ),
             top_n_initial_batch_size: coordinator_config.top_n_initial_batch_size,
+            hit_batch_options: HitBatchOptions::from(coordinator_config),
             spider_option: SpiderOption {
                 poll_interval: Duration::from_millis(
                     coordinator_config.result_polling_interval_millisecs.get(),
@@ -556,9 +555,6 @@ impl Coordinator {
         Ok(jobs)
     }
 }
-
-const MILLISECS_PER_MINUTE: NonZeroU64 =
-    NonZeroU64::new(60_000).expect("constant should not be zero");
 
 /// A query job that was submitted to Spider by a previous coordinator instance.
 #[derive(sqlx::FromRow)]

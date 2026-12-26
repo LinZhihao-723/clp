@@ -70,7 +70,11 @@ pub async fn plan(
                 *limit,
                 *aggregation,
                 selected_archives,
-                context.top_n_initial_batch_size,
+                &HitBatchConfig::for_root(
+                    context.top_n_initial_batch_size,
+                    aggregation.is_some(),
+                    context.hit_batch_options,
+                ),
                 archive_task_max_num_retry,
             )?;
             context.create_search_results_index(job_id).await?;
@@ -119,7 +123,7 @@ fn build_top_n_plan(
     limit: NonZeroU32,
     aggregation: Option<Aggregation>,
     archives: Vec<SelectedArchive>,
-    initial_batch_size: NonZeroUsize,
+    batch_config: &HitBatchConfig,
     archive_task_max_num_retry: u32,
 ) -> Result<JobPlan, Error> {
     let search = TopNSearch::new(
@@ -128,7 +132,7 @@ fn build_top_n_plan(
         archives,
         archive_task_max_num_retry,
         limit,
-        &HitBatchConfig::for_root(initial_batch_size, aggregation.is_some()),
+        batch_config,
     );
     let (graph, input) = search.build_root_graph(aggregation)?;
     Ok(JobPlan { graph, input })
@@ -136,9 +140,32 @@ fn build_top_n_plan(
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
+    use std::num::NonZeroU64;
     use std::num::NonZeroUsize;
 
+    use clp_rust_utils::clp_config::package::config::HitRangeLimit;
+    use clp_rust_utils::clp_config::package::config::QueryCoordinator;
+    use clp_rust_utils::clp_config::package::config::TopNBatchPolicy;
+    use clp_rust_utils::clp_config::package::config::TopNHitAggregators;
+    use clp_rust_utils::dataset::DatasetName;
+    use clp_rust_utils::dataset::NonEmptyDatasetNames;
+    use clp_rust_utils::job_config::SearchQuery;
+    use clp_rust_utils::job_config::TimeRange;
+    use clp_rust_utils::task_io::query::SelectedArchive;
+    use clp_rust_utils::task_io::query::top_n::HitBatchConfig;
+    use clp_rust_utils::task_io::query::top_n::HitBatchOptions;
+    use clp_rust_utils::task_io::query::top_n::HitProgress;
+    use clp_rust_utils::task_io::query::top_n::TopNSearch;
+    use clp_rust_utils::types::non_empty_string::ExpectedNonEmpty;
+    use non_empty_string::NonEmptyString;
+    use spider_core::task::AggregatorOperation;
+    use spider_core::task::TimeoutPolicy;
+
+    use super::build_top_n_plan;
     use super::is_top_n_search;
+
+    const LIMIT: NonZeroU32 = NonZeroU32::new(50).expect("50 is positive");
 
     #[test]
     fn archive_count_bounds_tree_admission() {
@@ -152,5 +179,114 @@ mod tests {
         assert!(is_top_n_search(32_768, INITIAL_BATCH_SIZE, false));
         assert!(!is_top_n_search(32_769, INITIAL_BATCH_SIZE, false));
         assert!(!is_top_n_search(32_769, INITIAL_BATCH_SIZE, true));
+    }
+
+    #[test]
+    fn top_n_plan_follows_the_configured_aggregators_and_batch_policy() -> anyhow::Result<()> {
+        let max_hit_ranges = HitRangeLimit::try_from(NonZeroUsize::new(5).expect("5 is positive"))?;
+        for (aggregators, first_operation, expected_max_hit_ranges) in [
+            (TopNHitAggregators::MinSum, AggregatorOperation::Min, None),
+            (TopNHitAggregators::Cutoff, AggregatorOperation::Max, None),
+            (
+                TopNHitAggregators::NthLargest,
+                AggregatorOperation::NthLargest {
+                    n: NonZeroU64::from(LIMIT),
+                },
+                Some(max_hit_ranges),
+            ),
+        ] {
+            assert_plan_follows_config(
+                &QueryCoordinator {
+                    top_n_batch_policy: TopNBatchPolicy::AllRemaining,
+                    top_n_hit_aggregators: aggregators,
+                    top_n_initial_batch_size: NonZeroUsize::new(2).expect("2 is positive"),
+                    top_n_max_hit_ranges: max_hit_ranges,
+                    ..QueryCoordinator::default()
+                },
+                first_operation,
+                expected_max_hit_ranges,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Asserts that the plan of a top-N search has two aggregators, of which the first one has
+    /// `first_operation`, that its searches take `expected_max_hit_ranges` as an input if it's
+    /// given, and that its second batch has all remaining archives.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`str::parse`]'s errors.
+    /// * [`NonEmptyDatasetNames::try_from`]'s errors.
+    /// * [`build_top_n_plan`]'s errors.
+    /// * [`rmp_serde::from_slice`]'s errors.
+    /// * [`TopNSearch::build_next_hit_graph`]'s errors.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an assertion fails.
+    fn assert_plan_follows_config(
+        coordinator_config: &QueryCoordinator,
+        first_operation: AggregatorOperation,
+        expected_max_hit_ranges: Option<HitRangeLimit>,
+    ) -> anyhow::Result<()> {
+        const NUM_ARCHIVES: usize = 20;
+
+        let dataset = DatasetName::default();
+        let archives = (0..NUM_ARCHIVES)
+            .map(|index| {
+                Ok(SelectedArchive {
+                    dataset: dataset.clone(),
+                    uuid: format!("00000000-0000-0000-0000-{index:012}").parse()?,
+                    end_timestamp_millisecs: 100,
+                    timeout_policy: TimeoutPolicy::default(),
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let plan = build_top_n_plan(
+            42,
+            SearchQuery {
+                datasets: NonEmptyDatasetNames::try_from(vec![dataset])?,
+                query_string: NonEmptyString::from_static_str("*"),
+                time_range: TimeRange::default(),
+                ignore_case: false,
+            },
+            LIMIT,
+            None,
+            archives,
+            &HitBatchConfig::for_root(
+                coordinator_config.top_n_initial_batch_size,
+                false,
+                HitBatchOptions::from(coordinator_config),
+            ),
+            1,
+        )?;
+
+        let operations: Vec<_> = plan
+            .graph
+            .get_aggregators()
+            .iter()
+            .map(|aggregator| aggregator.operation)
+            .collect();
+        assert_eq!(operations, [first_operation, AggregatorOperation::Sum]);
+        let inputs = plan.input.into_positional_inputs(std::convert::identity);
+        if let Some(expected_max_hit_ranges) = expected_max_hit_ranges {
+            assert_eq!(
+                rmp_serde::from_slice::<HitRangeLimit>(&inputs[4])?,
+                expected_max_hit_ranges
+            );
+        }
+        let continuation: TopNSearch =
+            rmp_serde::from_slice(inputs.last().expect("the finisher has an input"))?;
+        let (next_batch, _) = continuation
+            .build_next_hit_graph(&HitProgress::BelowLimit { count: 0 })?
+            .expect("archives remain after the first batch");
+        assert_eq!(
+            next_batch.get_num_tasks(),
+            NUM_ARCHIVES - coordinator_config.top_n_initial_batch_size.get()
+        );
+        Ok(())
     }
 }

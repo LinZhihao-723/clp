@@ -7,6 +7,8 @@ use std::path::PathBuf;
 
 use non_empty_string::NonEmptyString;
 use serde::Deserialize;
+use serde::Serialize;
+use spider_core::job::submission::MAX_RANGES_PER_CONTRIBUTION;
 
 use crate::archive::ArchiveUuid;
 use crate::clp_config::AwsAuthentication;
@@ -612,6 +614,85 @@ impl Default for Telemetry {
     }
 }
 
+/// Mirror of `clp_py_utils.clp_config.TopNHitAggregators`: the values that the archive searches of
+/// a top-N search share while they run.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TopNHitAggregators {
+    #[default]
+    None,
+
+    /// The minimum timestamp and the number of the hits stored so far.
+    MinSum,
+
+    /// The latest cutoff timestamp read from the results cache, and the number of the hits stored
+    /// so far.
+    Cutoff,
+
+    /// A bound for the timestamp of the Nth newest hit, derived from ranges of each archive's hits,
+    /// and the number of the hits stored so far.
+    NthLargest,
+}
+
+/// Mirror of `clp_py_utils.clp_config.TopNBatchPolicy`: how many archives a top-N search dispatches
+/// after its first batch.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TopNBatchPolicy {
+    /// A number that depends on the progress of the previous batch.
+    #[default]
+    Adaptive,
+
+    /// All eligible archives, in one batch.
+    AllRemaining,
+}
+
+/// The maximum number of ranges in which an archive search reports its hits to an aggregator, from
+/// 1 to [`MAX_RANGES_PER_CONTRIBUTION`]. Mirror of `clp_py_utils.clp_config.HitRangeLimit`.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(try_from = "NonZeroUsize", into = "NonZeroUsize")]
+pub struct HitRangeLimit {
+    value: NonZeroUsize,
+}
+
+impl Default for HitRangeLimit {
+    fn default() -> Self {
+        Self {
+            value: NonZeroUsize::new(8).expect("8 is positive"),
+        }
+    }
+}
+
+impl std::fmt::Display for HitRangeLimit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.value.fmt(formatter)
+    }
+}
+
+impl TryFrom<NonZeroUsize> for HitRangeLimit {
+    type Error = HitRangeLimitError;
+
+    fn try_from(value: NonZeroUsize) -> Result<Self, Self::Error> {
+        if value.get() > MAX_RANGES_PER_CONTRIBUTION {
+            return Err(HitRangeLimitError { value });
+        }
+        Ok(Self { value })
+    }
+}
+
+impl From<HitRangeLimit> for NonZeroUsize {
+    fn from(limit: HitRangeLimit) -> Self {
+        limit.value
+    }
+}
+
+/// An error returned when a [`HitRangeLimit`] is too large.
+#[derive(Debug, Eq, PartialEq, thiserror::Error)]
+#[error("{value} hit ranges exceed the limit of {MAX_RANGES_PER_CONTRIBUTION}")]
+pub struct HitRangeLimitError {
+    value: NonZeroUsize,
+}
+
 /// Query coordinator configuration.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(default)]
@@ -623,7 +704,10 @@ pub struct QueryCoordinator {
     pub query_task_max_retry: u32,
     pub result_polling_interval_millisecs: NonZeroU64,
     pub termination_timeout_secs: NonZeroU64,
+    pub top_n_batch_policy: TopNBatchPolicy,
+    pub top_n_hit_aggregators: TopNHitAggregators,
     pub top_n_initial_batch_size: NonZeroUsize,
+    pub top_n_max_hit_ranges: HitRangeLimit,
 }
 
 impl Default for QueryCoordinator {
@@ -641,8 +725,11 @@ impl Default for QueryCoordinator {
                 .expect("default result polling interval should not be zero"),
             termination_timeout_secs: NonZeroU64::new(30)
                 .expect("default termination timeout should not be zero"),
+            top_n_batch_policy: TopNBatchPolicy::default(),
+            top_n_hit_aggregators: TopNHitAggregators::default(),
             top_n_initial_batch_size: NonZeroUsize::new(4)
                 .expect("default top-N initial batch size should not be zero"),
+            top_n_max_hit_ranges: HitRangeLimit::default(),
         }
     }
 }
@@ -734,13 +821,16 @@ fn default_stream_staging_directory() -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
     use std::path::Path;
 
     use super::ArchiveOutput;
     use super::ArchiveOutputStorage;
     use super::Database;
+    use super::HitRangeLimit;
     use super::LogsInput;
     use super::Package;
+    use super::QueryCoordinator;
     use super::SpiderTaskExecutorConfig;
     use super::StorageEngine;
     use super::StreamOutput;
@@ -750,6 +840,36 @@ mod tests {
     #[test]
     fn package_defaults_to_clp_s_storage_engine() {
         assert_eq!(Package::default().storage_engine, StorageEngine::ClpS);
+    }
+
+    #[test]
+    fn hit_ranges_are_limited_to_what_a_task_can_report() -> anyhow::Result<()> {
+        let parse = |max_hit_ranges: usize| {
+            yaml_serde::from_str::<QueryCoordinator>(&format!(
+                "top_n_max_hit_ranges: {max_hit_ranges}"
+            ))
+        };
+        assert_eq!(
+            QueryCoordinator::default().top_n_max_hit_ranges,
+            parse(8)?.top_n_max_hit_ranges
+        );
+        for max_hit_ranges in [1, 64] {
+            assert_eq!(
+                parse(max_hit_ranges)?.top_n_max_hit_ranges,
+                HitRangeLimit::try_from(
+                    NonZeroUsize::new(max_hit_ranges).expect("the limit is positive")
+                )?
+            );
+        }
+        parse(0).expect_err("a search with hits must report at least one range");
+        let error = parse(65).expect_err("Spider rejects reports with more than 64 ranges");
+        assert!(
+            error
+                .to_string()
+                .contains("65 hit ranges exceed the limit of 64"),
+            "unexpected error: {error}"
+        );
+        Ok(())
     }
 
     #[test]

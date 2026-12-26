@@ -1,15 +1,21 @@
 //! The query tasks: the `#[task]` wrappers Spider invokes and their implementations.
 
 use clp_rust_utils::archive::ArchiveUuid;
+use clp_rust_utils::clp_config::package::config::HitRangeLimit;
 use clp_rust_utils::dataset::DatasetName;
 use clp_rust_utils::job_config::Aggregation;
 use clp_rust_utils::job_config::QueryJobId;
 use clp_rust_utils::job_config::QueryOutput;
 use clp_rust_utils::job_config::SearchQuery;
 use clp_rust_utils::task_io::extraction::ExtractTaskInput;
+use clp_rust_utils::task_io::query::top_n::HitProgress;
+use clp_rust_utils::task_io::query::top_n::HitSearch;
 use clp_rust_utils::task_io::query::top_n::TopNSearch;
 use spider_tdl::TaskContext;
 use spider_tdl::TdlError;
+use spider_tdl::r#std::List;
+use spider_tdl::r#std::RankedRange;
+use spider_tdl::r#std::int64;
 use spider_tdl::task;
 
 use crate::task::utils::into_tdl_error;
@@ -20,6 +26,7 @@ mod extract;
 mod results_cache;
 mod search;
 mod top_n;
+mod top_n_search;
 
 #[task(name = "query::clp_s_search")]
 pub(crate) fn clp_s_search_task(
@@ -40,6 +47,86 @@ pub(crate) fn clp_s_search_task(
         &output,
     )
     .map_err(into_tdl_error)
+}
+
+#[task(name = "query::clp_s_top_n_search")]
+pub(crate) fn clp_s_top_n_search_task(
+    ctx: TaskContext,
+    search: HitSearch,
+    dataset: DatasetName,
+    archive_uuid: ArchiveUuid,
+    timestamp_upper_bound_millisecs: int64,
+    min_timestamp_millisecs: Option<int64>,
+    num_hits: Option<int64>,
+) -> Result<(Option<int64>, Option<int64>), TdlError> {
+    let archive_search = top_n_search::ArchiveHitSearch {
+        ctx: &ctx,
+        config: crate::common::spider_task_executor_config(),
+        input: &search,
+        dataset: &dataset,
+        archive_uuid,
+        timestamp_upper_bound_millisecs,
+    };
+    let stats = archive_search
+        .search_with_hit_stats(min_timestamp_millisecs, num_hits)
+        .inspect_err(|error| archive_search.log_failure(error))
+        .map_err(into_tdl_error)?;
+    Ok(stats
+        .map(|stats| {
+            (
+                stats.min_timestamp_millisecs,
+                int64::from(stats.num_results.get()),
+            )
+        })
+        .unzip())
+}
+
+#[task(name = "query::clp_s_top_n_search_with_cutoff")]
+pub(crate) fn clp_s_top_n_search_with_cutoff_task(
+    ctx: TaskContext,
+    search: HitSearch,
+    dataset: DatasetName,
+    archive_uuid: ArchiveUuid,
+    timestamp_upper_bound_millisecs: int64,
+    cutoff_timestamp_millisecs: Option<int64>,
+) -> Result<(Option<int64>, Option<int64>), TdlError> {
+    let archive_search = top_n_search::ArchiveHitSearch {
+        ctx: &ctx,
+        config: crate::common::spider_task_executor_config(),
+        input: &search,
+        dataset: &dataset,
+        archive_uuid,
+        timestamp_upper_bound_millisecs,
+    };
+    archive_search
+        .search_with_cutoff(cutoff_timestamp_millisecs)
+        .inspect_err(|error| archive_search.log_failure(error))
+        .map_err(into_tdl_error)
+}
+
+#[task(name = "query::clp_s_top_n_search_with_hit_ranges")]
+pub(crate) fn clp_s_top_n_search_with_hit_ranges_task(
+    ctx: TaskContext,
+    search: HitSearch,
+    dataset: DatasetName,
+    archive_uuid: ArchiveUuid,
+    timestamp_upper_bound_millisecs: int64,
+    max_hit_ranges: HitRangeLimit,
+    cutoff_timestamp_millisecs: Option<int64>,
+) -> Result<(Option<List<RankedRange<int64>>>, Option<int64>), TdlError> {
+    let archive_search = top_n_search::ArchiveHitSearch {
+        ctx: &ctx,
+        config: crate::common::spider_task_executor_config(),
+        input: &search,
+        dataset: &dataset,
+        archive_uuid,
+        timestamp_upper_bound_millisecs,
+    };
+    let report = archive_search
+        .search_with_hit_ranges(max_hit_ranges, cutoff_timestamp_millisecs)
+        .inspect_err(|error| archive_search.log_failure(error))
+        .map_err(into_tdl_error)?;
+    Ok(report.unzip())
 }
 
 #[task(name = "query::clp_s_extract_json")]
@@ -189,6 +276,37 @@ pub(crate) fn finish_hit_batch_task(
     ctx: TaskContext,
     search: TopNSearch,
 ) -> Result<QueryJobId, TdlError> {
+    run_hit_batch_finisher(&ctx, search, None)
+}
+
+#[task(name = "query::finish_hit_batch_with_aggregators")]
+pub(crate) fn finish_hit_batch_with_aggregators_task(
+    ctx: TaskContext,
+    search: TopNSearch,
+    cutoff_timestamp_millisecs: Option<int64>,
+    num_hits: Option<int64>,
+) -> Result<QueryJobId, TdlError> {
+    let progress = search.progress_from_aggregators(cutoff_timestamp_millisecs, num_hits);
+    run_hit_batch_finisher(&ctx, search, progress)
+}
+
+/// Runs the finisher of a hit batch. `aggregated_progress` is the batch's progress, if the chain's
+/// aggregators determine it.
+///
+/// # Returns
+///
+/// The CLP query job ID on success.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`top_n::finish_hit_batch`]'s errors, as [`TdlError`].
+fn run_hit_batch_finisher(
+    ctx: &TaskContext,
+    search: TopNSearch,
+    aggregated_progress: Option<HitProgress>,
+) -> Result<QueryJobId, TdlError> {
     let query_job_id = search.job_id();
     tracing::info!(
         job_id = % ctx.job_id(),
@@ -199,7 +317,12 @@ pub(crate) fn finish_hit_batch_task(
     );
     let results_cache = &crate::common::spider_task_executor_config().results_cache;
     crate::common::runtime()
-        .block_on(top_n::finish_hit_batch(&ctx, search, results_cache))
+        .block_on(top_n::finish_hit_batch(
+            ctx,
+            search,
+            aggregated_progress,
+            results_cache,
+        ))
         .inspect_err(|error| {
             tracing::error!(
                 job_id = % ctx.job_id(),

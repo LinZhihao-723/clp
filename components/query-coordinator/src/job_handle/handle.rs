@@ -6,8 +6,11 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use clp_db::ClpDbClient;
+use clp_rust_utils::clp_config::package::config::ArchiveOutput as ArchiveOutputConfig;
+use clp_rust_utils::clp_config::package::config::QueryCoordinator as CoordinatorConfig;
 use clp_rust_utils::job_config::QueryJobId;
 use clp_rust_utils::search_results::search_document_sort;
+use clp_rust_utils::task_io::query::top_n::HitBatchOptions;
 use mongodb::IndexModel;
 use mongodb::bson::Document;
 use spider_core::task::TaskGraph;
@@ -105,12 +108,35 @@ pub struct ArchiveSelectionOptions {
     pub max_datasets_per_query: Option<NonZeroUsize>,
 }
 
+impl ArchiveSelectionOptions {
+    /// Factory function.
+    ///
+    /// # Returns
+    ///
+    /// The options that the package's configuration sets.
+    pub fn new(
+        archive_output_config: &ArchiveOutputConfig,
+        coordinator_config: &CoordinatorConfig,
+    ) -> Self {
+        const MILLISECS_PER_MINUTE: NonZeroU64 =
+            NonZeroU64::new(60_000).expect("constant should not be zero");
+
+        Self {
+            archive_retention_period_millisecs: archive_output_config
+                .retention_period
+                .map(|period| period.saturating_mul(MILLISECS_PER_MINUTE)),
+            max_datasets_per_query: coordinator_config.max_datasets_per_query,
+        }
+    }
+}
+
 /// Resources and configuration for job planning.
 pub struct JobHandleContext {
     pub clp_db: ClpDbClient,
     pub results_cache: mongodb::Database,
     pub archive_selection_options: ArchiveSelectionOptions,
     pub top_n_initial_batch_size: NonZeroUsize,
+    pub hit_batch_options: HitBatchOptions,
     pub spider_option: SpiderOption,
 }
 
@@ -131,5 +157,44 @@ impl JobHandleContext {
             .create_index(IndexModel::builder().keys(search_document_sort()).build())
             .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+    use std::num::NonZeroUsize;
+
+    use clp_rust_utils::clp_config::package::config::ArchiveOutput;
+    use clp_rust_utils::clp_config::package::config::QueryCoordinator;
+
+    use super::ArchiveSelectionOptions;
+
+    #[test]
+    fn retention_period_is_converted_from_minutes_to_milliseconds() {
+        for (minutes, expected_millisecs) in [
+            (None, None),
+            (Some(1), Some(60_000)),
+            (Some(43_200), Some(2_592_000_000)),
+            (Some(u64::MAX), Some(u64::MAX)),
+        ] {
+            let options = ArchiveSelectionOptions::new(
+                &ArchiveOutput {
+                    retention_period: minutes.and_then(NonZeroU64::new),
+                    ..ArchiveOutput::default()
+                },
+                &QueryCoordinator {
+                    max_datasets_per_query: NonZeroUsize::new(3),
+                    ..QueryCoordinator::default()
+                },
+            );
+            assert_eq!(
+                options
+                    .archive_retention_period_millisecs
+                    .map(NonZeroU64::get),
+                expected_millisecs
+            );
+            assert_eq!(options.max_datasets_per_query, NonZeroUsize::new(3));
+        }
     }
 }

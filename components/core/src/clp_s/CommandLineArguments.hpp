@@ -40,6 +40,8 @@ public:
         std::string dataset;
         uint64_t batch_size{1000};
         std::optional<uint64_t> max_num_results;
+        bool print_result_stats{false};
+        std::optional<uint64_t> max_num_result_ranges;
     };
 
     struct FileOutputHandlerOptions {

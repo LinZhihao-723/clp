@@ -1,13 +1,19 @@
 //! Spider task graphs and continuation state for bounded results-cache searches.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::num::NonZeroU32;
+use std::num::NonZeroU64;
 use std::num::NonZeroUsize;
 
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
+use spider_core::task::AggregatorDescriptor;
+use spider_core::task::AggregatorId;
+use spider_core::task::AggregatorOperation;
+use spider_core::task::AggregatorValueType;
 use spider_core::task::DataTypeDescriptor;
 use spider_core::task::ExecutionPolicy;
 use spider_core::task::TaskDescriptor;
@@ -15,9 +21,15 @@ use spider_core::task::TaskGraph;
 use spider_core::task::TdlContext;
 use spider_core::task::TerminationTaskDescriptor;
 use spider_core::task::ValueTypeDescriptor;
+use spider_core::types::io::SharedInputId;
 use spider_core::types::io::TaskGraphInput;
 use spider_core::types::io::TaskGraphInputBuilder;
 
+use crate::clp_config::package::config::HitRangeLimit;
+use crate::clp_config::package::config::QueryCoordinator;
+use crate::clp_config::package::config::TopNBatchPolicy;
+use crate::clp_config::package::config::TopNHitAggregators;
+use crate::dataset::DatasetName;
 use crate::job_config::Aggregation;
 use crate::job_config::QueryJobId;
 use crate::job_config::QueryOutput;
@@ -51,16 +63,75 @@ pub enum Error {
     TimeRange(#[from] ReversedTimeRangeError),
 }
 
-/// The capped progress of a hit collection after a batch.
-#[derive(Debug)]
+/// What is known about a hit collection after a batch.
+#[derive(Debug, Eq, PartialEq)]
 pub enum HitProgress {
-    /// The hit collection holds `count` distinct search hits, fewer than N.
+    /// No cutoff is known. `count` is less than N, and an estimate of the number of distinct search
+    /// hits in the hit collection, which can hold N or more.
     BelowLimit { count: u32 },
 
-    /// The hit collection holds at least N distinct search hits. `nth_timestamp_millisecs` is the
-    /// timestamp of the Nth hit in the API's sort order (timestamp descending, then `_id`
-    /// ascending): the cutoff below which an unopened archive can't contribute.
+    /// The hit collection holds at least N distinct search hits that aren't older than
+    /// `nth_timestamp_millisecs`: the cutoff below which an unopened archive can't contribute. It's
+    /// the timestamp of the Nth hit in the API's sort order (timestamp descending, then `_id`
+    /// ascending), or an earlier one.
     AtLimit { nth_timestamp_millisecs: i64 },
+}
+
+impl HitProgress {
+    /// # Returns
+    ///
+    /// The cutoff below which an unopened archive can't contribute, or [`None`] if none is known.
+    #[must_use]
+    pub const fn cutoff_timestamp_millisecs(&self) -> Option<i64> {
+        match *self {
+            Self::BelowLimit { .. } => None,
+            Self::AtLimit {
+                nth_timestamp_millisecs,
+            } => Some(nth_timestamp_millisecs),
+        }
+    }
+}
+
+/// The values that the archive searches of a hit-batch chain share, as [`TopNHitAggregators`]
+/// describes them, and their settings.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum HitAggregators {
+    #[default]
+    None,
+
+    MinSum,
+    Cutoff,
+    NthLargest {
+        max_hit_ranges: HitRangeLimit,
+    },
+}
+
+/// The optional behaviours of a search's hit-batch chain.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HitBatchOptions {
+    /// The values that the chain's archive searches share.
+    pub aggregators: HitAggregators,
+
+    /// How the width of each batch after the first one is chosen.
+    pub batch_policy: TopNBatchPolicy,
+}
+
+impl From<&QueryCoordinator> for HitBatchOptions {
+    fn from(config: &QueryCoordinator) -> Self {
+        Self {
+            aggregators: match config.top_n_hit_aggregators {
+                TopNHitAggregators::None => HitAggregators::None,
+                TopNHitAggregators::MinSum => HitAggregators::MinSum,
+                TopNHitAggregators::Cutoff => HitAggregators::Cutoff,
+                TopNHitAggregators::NthLargest => HitAggregators::NthLargest {
+                    max_hit_ranges: config.top_n_max_hit_ranges,
+                },
+            },
+            batch_policy: config.top_n_batch_policy,
+        }
+    }
 }
 
 /// Validated settings of a search's hit-batch chain.
@@ -71,6 +142,8 @@ pub struct HitBatchConfig {
 
     /// The number of hit-batch levels the chain may use.
     max_batches: NonZeroUsize,
+
+    options: HitBatchOptions,
 }
 
 impl HitBatchConfig {
@@ -82,7 +155,11 @@ impl HitBatchConfig {
     ///
     /// Panics if Spider's depth limit does not allow any hit batches.
     #[must_use]
-    pub const fn for_root(initial_batch_size: NonZeroUsize, has_timeline: bool) -> Self {
+    pub const fn for_root(
+        initial_batch_size: NonZeroUsize,
+        has_timeline: bool,
+        options: HitBatchOptions,
+    ) -> Self {
         let max_batches = if has_timeline {
             MAX_LAUNCHER_ROOT_BATCHES
         } else {
@@ -92,6 +169,7 @@ impl HitBatchConfig {
             initial_batch_size,
             max_batches: NonZeroUsize::new(max_batches)
                 .expect("Spider permits at least one level of hit batches"),
+            options,
         }
     }
 
@@ -109,6 +187,7 @@ impl HitBatchConfig {
     pub const fn new(
         initial_batch_size: NonZeroUsize,
         max_batches: NonZeroUsize,
+        options: HitBatchOptions,
     ) -> Result<Self, Error> {
         if max_batches.get() > MAX_HIT_ROOT_BATCHES {
             return Err(Error::BatchDepthExceeded {
@@ -119,8 +198,20 @@ impl HitBatchConfig {
         Ok(Self {
             initial_batch_size,
             max_batches,
+            options,
         })
     }
+}
+
+/// The input that the archive searches of a hit batch have in common, if they share aggregators.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HitSearch {
+    pub query_job_id: QueryJobId,
+    pub query: SearchQuery,
+
+    /// The number of hits N that the top-N search keeps.
+    pub limit: NonZeroU32,
 }
 
 /// Frozen search inputs and state for the unopened archive suffix.
@@ -138,6 +229,11 @@ pub struct TopNSearch {
     previous_hit_count: u32,
     cutoff_timestamp_millisecs: Option<i64>,
     batches_left: usize,
+
+    /// A state serializes as an array, so this must stay the only field that can be left out, and
+    /// the last one.
+    #[serde(default, skip_serializing_if = "is_default")]
+    options: HitBatchOptions,
 }
 
 impl TopNSearch {
@@ -169,6 +265,7 @@ impl TopNSearch {
             previous_hit_count: 0,
             cutoff_timestamp_millisecs: None,
             batches_left: batch_config.max_batches.get(),
+            options: batch_config.options,
         }
     }
 
@@ -211,6 +308,61 @@ impl TopNSearch {
             });
         }
         Ok(())
+    }
+
+    /// Derives the hit collection's progress from the values that the chain's aggregators have
+    /// after every search of the latest batch has reported.
+    ///
+    /// The hit collection itself may tell more, such as a later cutoff or the exact number of hits.
+    /// Not knowing it only costs work, since a cutoff from the aggregators never excludes an
+    /// archive that can contribute.
+    ///
+    /// # Returns
+    ///
+    /// The progress, or [`None`] if it must be read from the hit collection, because:
+    ///
+    /// * the chain has no aggregators; or
+    /// * at least N hits were counted, and:
+    ///   * `cutoff_timestamp_millisecs` is the minimum timestamp of the counted hits, which can be
+    ///     far below the Nth hit's timestamp; or
+    ///   * no search could read a cutoff.
+    ///
+    /// With [`HitAggregators::NthLargest`], the aggregators always determine the progress.
+    #[must_use]
+    pub fn progress_from_aggregators(
+        &self,
+        cutoff_timestamp_millisecs: Option<i64>,
+        num_hits: Option<i64>,
+    ) -> Option<HitProgress> {
+        let count_below_limit = u32::try_from(num_hits.unwrap_or(0))
+            .ok()
+            .filter(|&count| count < self.limit.get());
+        match (self.options.aggregators, cutoff_timestamp_millisecs) {
+            (HitAggregators::None, _) => None,
+            (
+                HitAggregators::Cutoff | HitAggregators::NthLargest { .. },
+                Some(nth_timestamp_millisecs),
+            ) => Some(HitProgress::AtLimit {
+                nth_timestamp_millisecs,
+            }),
+            (HitAggregators::MinSum, _) | (HitAggregators::Cutoff, None) => {
+                count_below_limit.map(|count| HitProgress::BelowLimit { count })
+            }
+            (HitAggregators::NthLargest { .. }, None) => Some(HitProgress::BelowLimit {
+                count: count_below_limit.unwrap_or_else(|| {
+                    // Only a bug in Spider's aggregators leads here, since both get the same hits.
+                    // Searching on without a cutoff keeps the results right, whereas a panic would
+                    // abort the task executor.
+                    tracing::warn!(
+                        query_job_id = self.job_id,
+                        num_hits,
+                        limit = self.limit.get(),
+                        "The aggregators counted enough hits, but have no cutoff."
+                    );
+                    self.limit.get() - 1
+                }),
+            }),
+        }
     }
 
     /// Builds the root graph for this search.
@@ -267,7 +419,11 @@ impl TopNSearch {
         Ok((graph, inputs.build()))
     }
 
-    /// Builds the first hit batch of a chain.
+    /// Builds the first hit batch of a chain, which defines the chain's aggregators.
+    ///
+    /// With [`HitAggregators::MinSum`] and [`HitAggregators::NthLargest`], the chain searches only
+    /// one archive per UUID, the one with the highest upper bound: archives with the same UUID
+    /// store the same hits, which must not be counted twice.
     ///
     /// # Returns
     ///
@@ -282,14 +438,22 @@ impl TopNSearch {
     ///
     /// * [`Self::build_batch_graph`]'s errors.
     pub fn build_first_hit_graph(
-        self,
+        mut self,
         publish_hits: bool,
     ) -> Result<(TaskGraph, TaskGraphInput), Error> {
-        self.build_batch_graph(publish_hits)
+        if matches!(
+            self.options.aggregators,
+            HitAggregators::MinSum | HitAggregators::NthLargest { .. }
+        ) {
+            let mut uuids = HashSet::with_capacity(self.archives.len());
+            self.archives.retain(|archive| uuids.insert(archive.uuid));
+        }
+        self.build_batch_graph(publish_hits, false)
     }
 
     /// Applies the hit collection's progress after the latest batch, as [`Self::adapt_batch`]
-    /// describes, then builds the next hit batch, which doesn't publish the hits.
+    /// describes, then builds the next hit batch, which doesn't publish the hits. It must be a
+    /// child of the latest batch, since it inherits that batch's aggregators.
     ///
     /// # Returns
     ///
@@ -319,7 +483,7 @@ impl TopNSearch {
         if self.archives.is_empty() {
             return Ok(None);
         }
-        self.build_batch_graph(false).map(Some)
+        self.build_batch_graph(false, true).map(Some)
     }
 
     /// Builds the timeline child, which counts every selected archive's events by `aggregation`
@@ -366,15 +530,15 @@ impl TopNSearch {
 
     /// Updates the eligible archive suffix and the next hit batch width from observed progress.
     ///
-    /// `progress` is the hit collection's state after the batch just dispatched. The algorithm uses
-    /// these symbols:
+    /// `progress` is what is known about the hit collection after the batch just dispatched. The
+    /// algorithm uses these symbols:
     ///
     /// * N: the hit limit.
     /// * W: the initial batch size, the minimum width of every batch.
     /// * H: the number of archives in the batch just dispatched (`current_batch_size`).
-    /// * C: the capped hit count in `progress`.
+    /// * C: the capped hit count in `progress`, which can be an estimate.
     /// * P: the capped hit count after the previous batch (`previous_hit_count`).
-    /// * T: the Nth hit's timestamp in `progress`, once the hit collection holds N hits.
+    /// * T: the cutoff in `progress`, once one is known: the Nth hit's timestamp or an earlier one.
     ///
     /// The next width is requested as follows:
     ///
@@ -390,7 +554,8 @@ impl TopNSearch {
     ///   * Request 2H.
     ///
     /// The request is then raised to at least W and capped at 4H (the cap wins if W exceeds 4H),
-    /// and limited to the eligible archives that remain. At the last permitted batch level,
+    /// and limited to the eligible archives that remain. With [`TopNBatchPolicy::AllRemaining`],
+    /// the request is all of these archives instead. At the last permitted batch level,
     /// [`Self::build_next_hit_graph`] dispatches every remaining archive regardless of this width.
     /// Finally, C (N at the limit) becomes P for the next call.
     fn adapt_batch(&mut self, progress: &HitProgress) {
@@ -425,7 +590,12 @@ impl TopNSearch {
             }
             HitProgress::BelowLimit { count } => (count, growth_cap),
         };
-        let requested = raw_width.max(self.initial_batch_size.get()).min(growth_cap);
+        let requested = match self.options.batch_policy {
+            TopNBatchPolicy::Adaptive => {
+                raw_width.max(self.initial_batch_size.get()).min(growth_cap)
+            }
+            TopNBatchPolicy::AllRemaining => self.archives.len(),
+        };
         if let Some(width) = NonZeroUsize::new(requested.min(self.archives.len())) {
             self.current_batch_size = width;
         }
@@ -433,7 +603,8 @@ impl TopNSearch {
     }
 
     /// Builds a hit batch from the head of the remaining archives, with a commit that publishes the
-    /// hits if `publish_hits` is set.
+    /// hits if `publish_hits` is set. The batch inherits the chain's aggregators from its parent
+    /// job if `inherits_aggregators` is set, or defines them otherwise.
     ///
     /// # Returns
     ///
@@ -453,8 +624,7 @@ impl TopNSearch {
     /// ## Forwarded from calls
     ///
     /// * [`TaskGraph::new`]'s errors.
-    /// * [`crate::job_config::TimeRange::new`]'s errors.
-    /// * [`append_archive_search_tasks`]'s errors.
+    /// * [`Self::append_batch_searches`]'s errors.
     /// * [`Self::append_finisher`]'s errors.
     ///
     /// # Panics
@@ -463,6 +633,7 @@ impl TopNSearch {
     fn build_batch_graph(
         mut self,
         publish_hits: bool,
+        inherits_aggregators: bool,
     ) -> Result<(TaskGraph, TaskGraphInput), Error> {
         if self.archives.is_empty() {
             return Err(Error::EmptySelection);
@@ -481,38 +652,11 @@ impl TopNSearch {
             tdl_context: tdl_context("query::publish_hits"),
             execution_policy: Some(control_execution_policy()),
         });
-        let graph = TaskGraph::new(commit, None)?;
         let batch_len = self.batch_len();
-        let adjusted_query;
-        // Nonpositive cutoffs can leave zero-bound archives that cannot apply time filters.
-        let query = if let Some(cutoff_timestamp_millisecs) = self
-            .cutoff_timestamp_millisecs
-            .filter(|&cutoff_timestamp_millisecs| cutoff_timestamp_millisecs > 0)
-        {
-            let range = self.query.time_range;
-            adjusted_query = SearchQuery {
-                time_range: crate::job_config::TimeRange::new(
-                    range
-                        .begin_timestamp_millisecs()
-                        .max(Some(cutoff_timestamp_millisecs)),
-                    range.end_timestamp_millisecs(),
-                )?,
-                ..self.query.clone()
-            };
-            &adjusted_query
-        } else {
-            &self.query
-        };
-        let (mut graph, mut inputs) = append_archive_search_tasks(
-            graph,
-            self.job_id,
-            query,
-            &QueryOutput::ResultsCache(ResultsCacheOutput {
-                max_num_results: Some(self.limit),
-                aggregation: None,
-            }),
+        let (mut graph, mut inputs) = self.append_batch_searches(
+            TaskGraph::new(commit, None)?,
             &self.archives[..batch_len],
-            self.archive_task_max_num_retry,
+            inherits_aggregators,
         )?;
 
         if batch_len < self.archives.len() || publish_hits {
@@ -523,6 +667,102 @@ impl TopNSearch {
             self.append_finisher(&mut graph, &mut inputs)?;
         }
         Ok((graph, inputs.build()))
+    }
+
+    /// Appends the searches of a hit batch's archives to a graph without tasks, connected to the
+    /// chain's aggregators if there are any. These are inherited from the parent job if
+    /// `inherits_aggregators` is set, or defined in this graph otherwise.
+    ///
+    /// # Returns
+    ///
+    /// A tuple on success, containing:
+    ///
+    /// * The graph with the new search tasks.
+    /// * The builder with the corresponding positional inputs.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`crate::job_config::TimeRange::narrow_to_cutoff`]'s errors.
+    /// * [`append_archive_search_tasks`]'s errors.
+    /// * [`TaskGraph::insert_aggregator`]'s errors.
+    /// * [`append_hit_search_tasks`]'s errors.
+    fn append_batch_searches(
+        &self,
+        mut graph: TaskGraph,
+        archives: &[SelectedArchive],
+        inherits_aggregators: bool,
+    ) -> Result<(TaskGraph, TaskGraphInputBuilder), Error> {
+        let time_range = self.query.time_range;
+        let query = SearchQuery {
+            time_range: match self.cutoff_timestamp_millisecs {
+                Some(cutoff) => time_range.narrow_to_cutoff(cutoff)?,
+                None => time_range,
+            },
+            ..self.query.clone()
+        };
+        let (task_function, operations, num_read_aggregators, max_hit_ranges) =
+            match self.options.aggregators {
+                HitAggregators::None => {
+                    return append_archive_search_tasks(
+                        graph,
+                        self.job_id,
+                        &query,
+                        &QueryOutput::ResultsCache(ResultsCacheOutput {
+                            max_num_results: Some(self.limit),
+                            aggregation: None,
+                        }),
+                        archives,
+                        self.archive_task_max_num_retry,
+                    );
+                }
+                // The minimum must come first: tasks read the aggregators in descending order, so
+                // the sum never includes hits that the minimum doesn't cover.
+                HitAggregators::MinSum => (
+                    "query::clp_s_top_n_search",
+                    [AggregatorOperation::Min, AggregatorOperation::Sum],
+                    2,
+                    None,
+                ),
+                HitAggregators::Cutoff => (
+                    "query::clp_s_top_n_search_with_cutoff",
+                    [AggregatorOperation::Max, AggregatorOperation::Sum],
+                    1,
+                    None,
+                ),
+                HitAggregators::NthLargest { max_hit_ranges } => (
+                    "query::clp_s_top_n_search_with_hit_ranges",
+                    [
+                        AggregatorOperation::NthLargest {
+                            n: NonZeroU64::from(self.limit),
+                        },
+                        AggregatorOperation::Sum,
+                    ],
+                    1,
+                    Some(max_hit_ranges),
+                ),
+            };
+        for (raw_id, operation) in (0..).zip(operations) {
+            graph.insert_aggregator(AggregatorDescriptor {
+                operation,
+                value_type: AggregatorValueType::Int64,
+                inherited_from: inherits_aggregators.then(|| AggregatorId::new(raw_id)),
+            })?;
+        }
+        append_hit_search_tasks(
+            graph,
+            task_function,
+            num_read_aggregators,
+            &HitSearch {
+                query_job_id: self.job_id,
+                query,
+                limit: self.limit,
+            },
+            max_hit_ranges,
+            archives,
+            self.archive_task_max_num_retry,
+        )
     }
 
     /// # Returns
@@ -536,7 +776,8 @@ impl TopNSearch {
         }
     }
 
-    /// Appends the batch finisher and its continuation input.
+    /// Appends the batch finisher, which reads all of the graph's aggregators, and its continuation
+    /// input.
     ///
     /// # Errors
     ///
@@ -550,12 +791,21 @@ impl TopNSearch {
         graph: &mut TaskGraph,
         inputs: &mut TaskGraphInputBuilder,
     ) -> Result<(), Error> {
+        // Keep task names and positional input order in sync with the TDL package.
+        let task_function = match self.options.aggregators {
+            HitAggregators::None => "query::finish_hit_batch",
+            HitAggregators::MinSum | HitAggregators::Cutoff | HitAggregators::NthLargest { .. } => {
+                "query::finish_hit_batch_with_aggregators"
+            }
+        };
+        let mut input_types = vec![DataTypeDescriptor::Value(
+            ValueTypeDescriptor::struct_from_name("TopNSearch")?,
+        )];
+        input_types.extend(aggregator_connections(graph));
         graph.insert_task(TaskDescriptor {
-            tdl_context: tdl_context("query::finish_hit_batch"),
+            tdl_context: tdl_context(task_function),
             execution_policy: Some(control_execution_policy()),
-            inputs: vec![DataTypeDescriptor::Value(
-                ValueTypeDescriptor::struct_from_name("TopNSearch")?,
-            )],
+            inputs: input_types,
             outputs: vec![DataTypeDescriptor::Value(ValueTypeDescriptor::int32())],
             input_sources: None,
             wait_for: (0..graph.get_num_tasks()).collect(),
@@ -646,6 +896,39 @@ pub fn timeline_commit_task() -> TerminationTaskDescriptor {
 const MAX_LAUNCHER_ROOT_BATCHES: usize = spider_core::job::submission::MAX_DEPTH as usize;
 const MAX_HIT_ROOT_BATCHES: usize = MAX_LAUNCHER_ROOT_BATCHES + 1;
 
+/// The dataset names that the archive tasks of a graph take as shared inputs.
+///
+/// # Type Parameters
+///
+/// * `'archives` - The lifetime of the borrowed dataset names.
+#[derive(Default)]
+struct SharedDatasetInputs<'archives> {
+    ids: HashMap<&'archives DatasetName, SharedInputId>,
+}
+
+impl<'archives> SharedDatasetInputs<'archives> {
+    /// Appends `dataset` to the positional inputs, with one payload for all tasks that take it.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`TaskGraphInputBuilder::create_shared_input_payload`]'s errors.
+    /// * [`TaskGraphInputBuilder::append_shared_task_input`]'s errors.
+    fn append_task_input(
+        &mut self,
+        inputs: &mut TaskGraphInputBuilder,
+        dataset: &'archives DatasetName,
+    ) -> Result<(), Error> {
+        let id = match self.ids.entry(dataset) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => *entry.insert(inputs.create_shared_input_payload(dataset)?),
+        };
+        inputs.append_shared_task_input(id)?;
+        Ok(())
+    }
+}
+
 /// Appends a regular task and positional inputs for each archive.
 ///
 /// # Returns
@@ -663,6 +946,7 @@ const MAX_HIT_ROOT_BATCHES: usize = MAX_LAUNCHER_ROOT_BATCHES + 1;
 /// * [`ValueTypeDescriptor::struct_from_name`]'s errors.
 /// * [`TaskGraph::insert_task`]'s errors.
 /// * [`TaskGraphInputBuilder::append_shared_task_input`]'s errors.
+/// * [`SharedDatasetInputs::append_task_input`]'s errors.
 /// * [`TaskGraphInputBuilder::append_task_input`]'s errors.
 fn append_archive_tasks(
     mut graph: TaskGraph,
@@ -678,15 +962,11 @@ fn append_archive_tasks(
     let job_id_input = inputs.create_shared_input_payload(&job_id)?;
     let query_input = inputs.create_shared_input_payload(query)?;
     let output_input = inputs.create_shared_input_payload(output)?;
-    let mut dataset_inputs = HashMap::new();
+    let mut dataset_inputs = SharedDatasetInputs::default();
     for archive in archives {
         graph.insert_task(TaskDescriptor {
             tdl_context: tdl_context(task_function),
-            execution_policy: Some(ExecutionPolicy {
-                max_num_retry,
-                timeout_policy: archive.timeout_policy.clone(),
-                ..ExecutionPolicy::default()
-            }),
+            execution_policy: Some(archive.execution_policy(max_num_retry)),
             inputs: vec![
                 DataTypeDescriptor::Value(ValueTypeDescriptor::int32()),
                 DataTypeDescriptor::Value(ValueTypeDescriptor::struct_from_name("SearchQuery")?),
@@ -698,20 +978,94 @@ fn append_archive_tasks(
             input_sources: None,
             wait_for: vec![],
         })?;
-        let dataset_input = match dataset_inputs.entry(&archive.dataset) {
-            Entry::Occupied(entry) => *entry.get(),
-            Entry::Vacant(entry) => {
-                let input = inputs.create_shared_input_payload(*entry.key())?;
-                *entry.insert(input)
-            }
-        };
         inputs.append_shared_task_input(job_id_input)?;
         inputs.append_shared_task_input(query_input)?;
-        inputs.append_shared_task_input(dataset_input)?;
+        dataset_inputs.append_task_input(&mut inputs, &archive.dataset)?;
         inputs.append_task_input(&archive.uuid)?;
         inputs.append_shared_task_input(output_input)?;
     }
     Ok((graph, inputs))
+}
+
+/// Appends an archive search for each archive. Its last inputs are connected to the graph's first
+/// `num_read_aggregators` aggregators, and its outputs to all of them. `max_hit_ranges` is the
+/// input before the connected ones, if it's given.
+///
+/// # Returns
+///
+/// A tuple on success, containing:
+///
+/// * The graph with the new search tasks.
+/// * The builder with the corresponding positional inputs.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`TaskGraphInputBuilder::create_shared_input_payload`]'s errors.
+/// * [`ValueTypeDescriptor::struct_from_name`]'s errors.
+/// * [`TaskGraph::insert_task`]'s errors.
+/// * [`TaskGraphInputBuilder::append_shared_task_input`]'s errors.
+/// * [`SharedDatasetInputs::append_task_input`]'s errors.
+/// * [`TaskGraphInputBuilder::append_task_input`]'s errors.
+fn append_hit_search_tasks(
+    mut graph: TaskGraph,
+    task_function: &str,
+    num_read_aggregators: usize,
+    search: &HitSearch,
+    max_hit_ranges: Option<HitRangeLimit>,
+    archives: &[SelectedArchive],
+    max_num_retry: u32,
+) -> Result<(TaskGraph, TaskGraphInputBuilder), Error> {
+    let mut inputs = TaskGraphInputBuilder::new();
+    // Keep task names and positional input order in sync with the TDL package.
+    let search_input = inputs.create_shared_input_payload(search)?;
+    let max_hit_ranges_input = max_hit_ranges
+        .map(|max_hit_ranges| inputs.create_shared_input_payload(&max_hit_ranges))
+        .transpose()?;
+    let mut dataset_inputs = SharedDatasetInputs::default();
+    let connections: Vec<_> = aggregator_connections(&graph).collect();
+    for archive in archives {
+        let mut input_types = vec![
+            DataTypeDescriptor::Value(ValueTypeDescriptor::struct_from_name("HitSearch")?),
+            DataTypeDescriptor::Value(ValueTypeDescriptor::struct_from_name("DatasetName")?),
+            DataTypeDescriptor::Value(ValueTypeDescriptor::struct_from_name("NonEmptyString")?),
+            DataTypeDescriptor::Value(ValueTypeDescriptor::int64()),
+        ];
+        if max_hit_ranges_input.is_some() {
+            input_types.push(DataTypeDescriptor::Value(
+                ValueTypeDescriptor::struct_from_name("HitRangeLimit")?,
+            ));
+        }
+        input_types.extend_from_slice(&connections[..num_read_aggregators]);
+        graph.insert_task(TaskDescriptor {
+            tdl_context: tdl_context(task_function),
+            execution_policy: Some(archive.execution_policy(max_num_retry)),
+            inputs: input_types,
+            outputs: connections.clone(),
+            input_sources: None,
+            wait_for: vec![],
+        })?;
+        inputs.append_shared_task_input(search_input)?;
+        dataset_inputs.append_task_input(&mut inputs, &archive.dataset)?;
+        inputs.append_task_input(&archive.uuid)?;
+        inputs.append_task_input(&timestamp_upper_bound_millisecs(
+            archive.end_timestamp_millisecs,
+        ))?;
+        if let Some(max_hit_ranges_input) = max_hit_ranges_input {
+            inputs.append_shared_task_input(max_hit_ranges_input)?;
+        }
+    }
+    Ok((graph, inputs))
+}
+
+/// # Returns
+///
+/// Connections to all aggregators of `graph`, in the order of their indices.
+fn aggregator_connections(graph: &TaskGraph) -> impl Iterator<Item = DataTypeDescriptor> {
+    (0..)
+        .zip(graph.get_aggregators())
+        .map(|(raw_id, _)| DataTypeDescriptor::Aggregator(AggregatorId::new(raw_id)))
 }
 
 /// # Returns
@@ -743,20 +1097,52 @@ fn timestamp_upper_bound_millisecs(end_timestamp_millisecs: i64) -> i64 {
     end_timestamp_millisecs.max(0)
 }
 
+/// # Type Parameters
+///
+/// * `ValueType` - The type of the value to compare with its default.
+///
+/// # Returns
+///
+/// Whether `value` is the default of its type.
+fn is_default<ValueType: Default + PartialEq>(value: &ValueType) -> bool {
+    ValueType::default() == *value
+}
+
 #[cfg(test)]
 mod tests {
     use std::convert::identity;
     use std::num::NonZeroU32;
+    use std::num::NonZeroU64;
     use std::num::NonZeroUsize;
 
     use spider_core::job::submission::MAX_DEPTH;
+    use spider_core::task::AggregatorDescriptor;
+    use spider_core::task::AggregatorId;
+    use spider_core::task::AggregatorOperation;
+    use spider_core::task::AggregatorValueType;
     use spider_core::types::io::TaskGraphInput;
+    use spider_core::types::io::TaskGraphInputEntry;
 
+    use super::HitAggregators;
+    use super::HitBatchOptions;
     use super::HitProgress;
+    use super::HitSearch;
     use super::TopNSearch;
     use crate::archive::ArchiveUuid;
+    use crate::clp_config::package::config::HitRangeLimit;
+    use crate::clp_config::package::config::QueryCoordinator;
+    use crate::clp_config::package::config::TopNBatchPolicy;
+    use crate::clp_config::package::config::TopNHitAggregators;
     use crate::job_config::SearchQuery;
     use crate::job_config::TimeRange;
+
+    /// The task functions of a hit batch, and the aggregators that they share.
+    struct BatchTasks {
+        search_function: &'static str,
+        finisher_function: &'static str,
+        operations: &'static [AggregatorOperation],
+        num_aggregators_read_by_searches: usize,
+    }
 
     #[test]
     fn root_with_aggregation_launches_subtrees_and_commits_timeline() -> anyhow::Result<()> {
@@ -1093,16 +1479,18 @@ mod tests {
         let initial_batch_size = NonZeroUsize::MIN;
         let at_limit = NonZeroUsize::new(max_batches).expect("the hit-root limit is positive");
         assert_eq!(
-            HitBatchConfig::new(initial_batch_size, at_limit)?,
+            HitBatchConfig::new(initial_batch_size, at_limit, HitBatchOptions::default())?,
             HitBatchConfig {
                 initial_batch_size,
                 max_batches: at_limit,
+                options: HitBatchOptions::default(),
             }
         );
 
         let above_limit = at_limit.saturating_add(1);
-        let error = HitBatchConfig::new(initial_batch_size, above_limit)
-            .expect_err("the budget exceeds the hit-root limit");
+        let error =
+            HitBatchConfig::new(initial_batch_size, above_limit, HitBatchOptions::default())
+                .expect_err("the budget exceeds the hit-root limit");
         assert!(
             matches!(error, super::Error::BatchDepthExceeded { batches_left, max_batches: maximum }
             if batches_left == max_batches + 1 && maximum == max_batches),
@@ -1175,7 +1563,7 @@ mod tests {
                 );
             }
             let limit = search.limit;
-            let (_, inputs) = search.build_batch_graph(false)?;
+            let (_, inputs) = search.build_batch_graph(false, true)?;
             let values = inputs.into_positional_inputs(identity);
             let (archive_inputs, remainder) = values.as_chunks::<5>();
             assert_eq!(remainder, &[] as &[Vec<u8>]);
@@ -1218,6 +1606,370 @@ mod tests {
     }
 
     #[test]
+    fn only_a_collection_at_the_limit_has_a_cutoff() {
+        assert_eq!(
+            HitProgress::BelowLimit { count: 49 }.cutoff_timestamp_millisecs(),
+            None
+        );
+        assert_eq!(
+            HitProgress::AtLimit {
+                nth_timestamp_millisecs: -5
+            }
+            .cutoff_timestamp_millisecs(),
+            Some(-5)
+        );
+    }
+
+    #[test]
+    fn aggregators_tell_the_progress_unless_only_a_weak_or_no_cutoff_is_known() {
+        let limit = search(&[130]).limit.get();
+        let num_hits = i64::from(limit);
+        let below_limit = |count| Some(HitProgress::BelowLimit { count });
+        let at_limit = |nth_timestamp_millisecs| {
+            Some(HitProgress::AtLimit {
+                nth_timestamp_millisecs,
+            })
+        };
+        let almost_at_limit = || below_limit(limit - 1);
+        for (cutoff, num_hits, expected_min_sum, expected_cutoff, expected_nth_largest) in [
+            (None, None, below_limit(0), below_limit(0), below_limit(0)),
+            (
+                None,
+                Some(num_hits - 1),
+                almost_at_limit(),
+                almost_at_limit(),
+                almost_at_limit(),
+            ),
+            (
+                Some(100),
+                Some(num_hits - 1),
+                almost_at_limit(),
+                at_limit(100),
+                at_limit(100),
+            ),
+            (
+                Some(100),
+                Some(num_hits),
+                None,
+                at_limit(100),
+                at_limit(100),
+            ),
+            (
+                Some(-5),
+                Some(i64::from(u32::MAX) + 1),
+                None,
+                at_limit(-5),
+                at_limit(-5),
+            ),
+            (None, Some(num_hits), None, None, almost_at_limit()),
+            (
+                None,
+                Some(i64::from(u32::MAX) + 1),
+                None,
+                None,
+                almost_at_limit(),
+            ),
+        ] {
+            for (aggregators, expected) in [
+                (HitAggregators::None, None),
+                (HitAggregators::MinSum, expected_min_sum),
+                (HitAggregators::Cutoff, expected_cutoff),
+                (nth_largest(), expected_nth_largest),
+            ] {
+                let search = search_with_options(
+                    &[130],
+                    HitBatchOptions {
+                        aggregators,
+                        ..HitBatchOptions::default()
+                    },
+                );
+                assert_eq!(
+                    search.progress_from_aggregators(cutoff, num_hits),
+                    expected,
+                    "{aggregators:?}, cutoff: {cutoff:?}, number: {num_hits:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn default_options_keep_the_ten_field_state_and_batches_without_aggregators()
+    -> anyhow::Result<()> {
+        let search = search(&[130, 110, 105]);
+        let state = rmp_serde::to_vec(&search)?;
+        // The marker of a msgpack array with ten elements.
+        assert_eq!(state[0], 0x9a);
+
+        let (first, _) = search.build_first_hit_graph(true)?;
+        let (next, _) = rmp_serde::from_slice::<TopNSearch>(&state)?
+            .build_next_hit_graph(&HitProgress::BelowLimit { count: 0 })?
+            .expect("archives remain below the hit limit");
+        for graph in [first, next] {
+            assert_eq!(graph.get_aggregators(), &[]);
+            let task = graph
+                .get_task(0)
+                .expect("the batch contains an archive search");
+            assert_eq!(task.get_tdl_context().task_func, "query::clp_s_search");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hit_batches_define_ordered_aggregators_once_and_connect_every_task() -> anyhow::Result<()> {
+        let aggregation = crate::job_config::Aggregation::CountByTime {
+            bucket_size_millisecs: crate::types::PositiveI64::new(60_000)
+                .expect("60,000 is positive"),
+        };
+        for (aggregators, tasks) in [
+            (
+                HitAggregators::None,
+                BatchTasks {
+                    search_function: "query::clp_s_search",
+                    finisher_function: "query::finish_hit_batch",
+                    operations: &[],
+                    num_aggregators_read_by_searches: 0,
+                },
+            ),
+            (
+                HitAggregators::MinSum,
+                BatchTasks {
+                    search_function: "query::clp_s_top_n_search",
+                    finisher_function: "query::finish_hit_batch_with_aggregators",
+                    operations: &[AggregatorOperation::Min, AggregatorOperation::Sum],
+                    num_aggregators_read_by_searches: 2,
+                },
+            ),
+            (
+                HitAggregators::Cutoff,
+                BatchTasks {
+                    search_function: "query::clp_s_top_n_search_with_cutoff",
+                    finisher_function: "query::finish_hit_batch_with_aggregators",
+                    operations: &[AggregatorOperation::Max, AggregatorOperation::Sum],
+                    num_aggregators_read_by_searches: 1,
+                },
+            ),
+            (
+                nth_largest(),
+                BatchTasks {
+                    search_function: "query::clp_s_top_n_search_with_hit_ranges",
+                    finisher_function: "query::finish_hit_batch_with_aggregators",
+                    operations: const {
+                        &[
+                            AggregatorOperation::NthLargest {
+                                n: NonZeroU64::new(3).expect("3 is positive"),
+                            },
+                            AggregatorOperation::Sum,
+                        ]
+                    },
+                    num_aggregators_read_by_searches: 1,
+                },
+            ),
+        ] {
+            for (has_timeline, publish_hits) in [(false, true), (false, false), (true, true)] {
+                let mut search = search_with_options(
+                    &[130, 110, 105, 104, 100],
+                    HitBatchOptions {
+                        aggregators,
+                        ..HitBatchOptions::default()
+                    },
+                );
+                if has_timeline {
+                    let (launcher, inputs) = search.build_root_graph(Some(aggregation))?;
+                    assert_eq!(launcher.get_aggregators(), &[]);
+                    let values = inputs.into_positional_inputs(identity);
+                    search = rmp_serde::from_slice(&values[0])?;
+                    let (timeline, _) = search.build_timeline_graph(aggregation)?;
+                    assert_eq!(timeline.get_aggregators(), &[]);
+                }
+                let (first, inputs) = search.build_first_hit_graph(publish_hits)?;
+                assert_two_searches_and_finisher(&first, &tasks, false);
+                let (next, _) = continuation(inputs)?
+                    .build_next_hit_graph(&HitProgress::BelowLimit { count: 2 })?
+                    .expect("archives remain below the hit limit");
+                assert_two_searches_and_finisher(&next, &tasks, true);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn aggregating_searches_receive_the_narrowed_query_and_upper_bounds() -> anyhow::Result<()> {
+        use crate::dataset::DatasetName;
+
+        let mut search = search_with_options(
+            &[130, 110, 105],
+            HitBatchOptions {
+                aggregators: HitAggregators::MinSum,
+                ..HitBatchOptions::default()
+            },
+        );
+        let other_dataset: DatasetName = "other".parse()?;
+        search.archives[1].dataset = other_dataset.clone();
+        search.archives[2].end_timestamp_millisecs = -5;
+        search.query.time_range = TimeRange::new(None, Some(150))?;
+        search.cutoff_timestamp_millisecs = Some(100);
+        search.batches_left = 1;
+        let expected_query = SearchQuery {
+            time_range: TimeRange::new(Some(100), Some(150))?,
+            ..search.query.clone()
+        };
+        let limit = search.limit;
+
+        let (_, inputs) = search.build_first_hit_graph(false)?;
+        // The search and the two dataset names.
+        assert_eq!(inputs.get_num_shared_input_payloads(), 3);
+        let values = inputs.into_positional_inputs(identity);
+        let (archive_inputs, remainder) = values.as_chunks::<4>();
+        assert_eq!(remainder, &[] as &[Vec<u8>]);
+        assert_eq!(archive_inputs.len(), 3);
+        let default_dataset = DatasetName::default();
+        for (
+            [search, dataset, uuid, upper_bound],
+            (expected_dataset, expected_uuid, expected_upper_bound),
+        ) in archive_inputs.iter().zip([
+            (
+                &default_dataset,
+                "00000000-0000-0000-0000-000000000130",
+                130,
+            ),
+            (&other_dataset, "00000000-0000-0000-0000-000000000110", 110),
+            (&default_dataset, "00000000-0000-0000-0000-000000000105", 0),
+        ]) {
+            let search: HitSearch = rmp_serde::from_slice(search)?;
+            assert_eq!(search.query_job_id, 42);
+            assert_eq!(search.query, expected_query);
+            assert_eq!(search.limit, limit);
+            assert_eq!(
+                &rmp_serde::from_slice::<DatasetName>(dataset)?,
+                expected_dataset
+            );
+            assert_eq!(
+                rmp_serde::from_slice::<ArchiveUuid>(uuid)?,
+                expected_uuid.parse()?
+            );
+            assert_eq!(
+                rmp_serde::from_slice::<i64>(upper_bound)?,
+                expected_upper_bound
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn searches_that_report_hit_ranges_receive_the_configured_limit_in_every_batch()
+    -> anyhow::Result<()> {
+        for max_hit_ranges in [1, 8] {
+            let max_hit_ranges = HitRangeLimit::try_from(
+                NonZeroUsize::new(max_hit_ranges).expect("the limit is positive"),
+            )?;
+            let options = HitBatchOptions::from(&QueryCoordinator {
+                top_n_hit_aggregators: TopNHitAggregators::NthLargest,
+                top_n_max_hit_ranges: max_hit_ranges,
+                ..QueryCoordinator::default()
+            });
+            let (_, first_inputs) = search_with_options(&[130, 110, 105, 104, 100], options)
+                .build_first_hit_graph(true)?;
+            let (_, next_inputs) = continuation(first_inputs.clone())?
+                .build_next_hit_graph(&HitProgress::BelowLimit { count: 2 })?
+                .expect("archives remain below the hit limit");
+            for (inputs, expected_upper_bounds) in
+                [(first_inputs, [130_i64, 110]), (next_inputs, [105, 104])]
+            {
+                let (archive_entries, _) = inputs.get_positional_inputs().as_chunks::<5>();
+                for [.., limit] in archive_entries {
+                    assert!(matches!(limit, TaskGraphInputEntry::SharedPayload(_)));
+                    assert_eq!(*limit, archive_entries[0][4]);
+                }
+                let values = inputs.into_positional_inputs(identity);
+                let (archive_inputs, finisher_inputs) = values.as_chunks::<5>();
+                assert_eq!(finisher_inputs.len(), 1);
+                assert_eq!(archive_inputs.len(), expected_upper_bounds.len());
+                for ([search, _, _, upper_bound, limit], expected_upper_bound) in
+                    archive_inputs.iter().zip(expected_upper_bounds)
+                {
+                    assert_eq!(rmp_serde::from_slice::<HitSearch>(search)?.limit.get(), 3);
+                    assert_eq!(
+                        rmp_serde::from_slice::<i64>(upper_bound)?,
+                        expected_upper_bound
+                    );
+                    assert_eq!(
+                        rmp_serde::from_slice::<HitRangeLimit>(limit)?,
+                        max_hit_ranges
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn all_remaining_policy_dispatches_every_eligible_archive_in_the_second_batch()
+    -> anyhow::Result<()> {
+        for (progress, expected_archive_count) in [
+            (HitProgress::BelowLimit { count: 0 }, 18),
+            (HitProgress::BelowLimit { count: 2 }, 18),
+            (
+                HitProgress::AtLimit {
+                    nth_timestamp_millisecs: 5,
+                },
+                14,
+            ),
+        ] {
+            let search = search_with_options(
+                &(1..=20).collect::<Vec<_>>(),
+                HitBatchOptions {
+                    batch_policy: TopNBatchPolicy::AllRemaining,
+                    ..HitBatchOptions::default()
+                },
+            );
+            assert_eq!(search.batch_len(), 2);
+            let (_, inputs) = search.build_first_hit_graph(true)?;
+            let (last, _) = continuation(inputs)?
+                .build_next_hit_graph(&progress)?
+                .expect("eligible archives remain");
+            assert_eq!(last.get_num_tasks(), expected_archive_count);
+            assert_eq!(last.get_task_graph_output_indices(), Vec::<usize>::new());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_counted_hit_searches_skip_repeated_archive_uuids() -> anyhow::Result<()> {
+        let aggregation = crate::job_config::Aggregation::CountByTime {
+            bucket_size_millisecs: crate::types::PositiveI64::new(60_000)
+                .expect("60,000 is positive"),
+        };
+        for (aggregators, expected_upper_bounds_millisecs) in [
+            (HitAggregators::None, [130, 110, 105].as_slice()),
+            (HitAggregators::MinSum, &[130, 110]),
+            (HitAggregators::Cutoff, &[130, 110, 105]),
+            (nth_largest(), &[130, 110]),
+        ] {
+            let mut search = search_with_options(
+                &[130, 110, 105],
+                HitBatchOptions {
+                    aggregators,
+                    ..HitBatchOptions::default()
+                },
+            );
+            search.archives[2].uuid = search.archives[0].uuid;
+            search.archives[2].dataset = "other".parse()?;
+            search.initial_batch_size = NonZeroUsize::MIN;
+            search.current_batch_size = NonZeroUsize::MIN;
+
+            let (timeline, _) = search.build_timeline_graph(aggregation)?;
+            assert_eq!(timeline.get_num_tasks(), 3, "{aggregators:?}");
+            let (_, inputs) = search.build_first_hit_graph(true)?;
+            assert_eq!(
+                timestamp_upper_bounds_millisecs(&continuation(inputs)?),
+                expected_upper_bounds_millisecs[1..],
+                "{aggregators:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn decoding_search_state_rejects_an_unordered_suffix() -> anyhow::Result<()> {
         let mut search = search(&[130, 110, 99]);
         search.archives.swap(0, 1);
@@ -1233,7 +1985,7 @@ mod tests {
 
     #[test]
     fn negative_end_timestamps_bound_archives_at_zero() -> anyhow::Result<()> {
-        let mut search = search(&[10, 0, 0]);
+        let mut search = search(&[10, 1, 0]);
         search.archives[1].end_timestamp_millisecs = -5;
         let mut search = rmp_serde::from_slice::<TopNSearch>(&rmp_serde::to_vec(&search)?)?;
         assert_eq!(timestamp_upper_bounds_millisecs(&search), [10, 0, 0]);
@@ -1244,6 +1996,79 @@ mod tests {
         Ok(())
     }
 
+    /// Asserts that a hit batch consists of two archive searches and a finisher that waits for
+    /// them, that these tasks read and update aggregators as `tasks` describes, and that only the
+    /// finisher has a job output.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an assertion fails.
+    fn assert_two_searches_and_finisher(
+        graph: &super::TaskGraph,
+        tasks: &BatchTasks,
+        are_inherited: bool,
+    ) {
+        let ids: Vec<_> = (0..)
+            .take(tasks.operations.len())
+            .map(AggregatorId::new)
+            .collect();
+        let expected_aggregators: Vec<_> = ids
+            .iter()
+            .zip(tasks.operations)
+            .map(|(&id, &operation)| AggregatorDescriptor {
+                operation,
+                value_type: AggregatorValueType::Int64,
+                inherited_from: are_inherited.then_some(id),
+            })
+            .collect();
+        assert_eq!(graph.get_aggregators(), expected_aggregators);
+        assert_eq!(graph.get_num_tasks(), 3);
+        for index in 0..2 {
+            let search = graph
+                .get_task(index)
+                .expect("the batch contains two archive searches");
+            assert_eq!(search.get_tdl_context().task_func, tasks.search_function);
+            let connections = search.get_aggregator_connections();
+            assert_eq!(
+                connections.get_inputs(),
+                &ids[..tasks.num_aggregators_read_by_searches]
+            );
+            assert_eq!(connections.get_outputs(), ids);
+        }
+        let finisher = graph
+            .get_task(2)
+            .expect("the finisher follows the searches");
+        assert_eq!(
+            finisher.get_tdl_context().task_func,
+            tasks.finisher_function
+        );
+        assert_eq!(finisher.get_parent_indices(), &[0, 1]);
+        assert_eq!(finisher.get_input_dep_indices().len(), 1);
+        assert_eq!(finisher.get_aggregator_connections().get_inputs(), ids);
+        assert_eq!(finisher.get_aggregator_connections().get_outputs(), &[]);
+        assert_eq!(finisher.get_output_dep_indices().len(), 1);
+        assert_eq!(
+            graph.get_task_graph_output_indices(),
+            finisher.get_output_dep_indices()
+        );
+    }
+
+    /// # Returns
+    ///
+    /// The variant with ranked ranges of hits, at their default limit.
+    fn nth_largest() -> HitAggregators {
+        HitAggregators::NthLargest {
+            max_hit_ranges: HitRangeLimit::default(),
+        }
+    }
+
+    /// # Returns
+    ///
+    /// A search with archives at the supplied end timestamps and the default options.
+    fn search(end_timestamps_millisecs: &[i64]) -> TopNSearch {
+        search_with_options(end_timestamps_millisecs, HitBatchOptions::default())
+    }
+
     /// # Returns
     ///
     /// A search with archives at the supplied end timestamps.
@@ -1252,7 +2077,10 @@ mod tests {
     ///
     /// Panics if an end timestamp cannot be represented as a nonnegative twelve-digit UUID suffix.
     /// Also panics if an archive index is too large for its hard timeout.
-    fn search(end_timestamps_millisecs: &[i64]) -> TopNSearch {
+    fn search_with_options(
+        end_timestamps_millisecs: &[i64],
+        options: HitBatchOptions,
+    ) -> TopNSearch {
         use crate::types::non_empty_string::ExpectedNonEmpty;
 
         let dataset = crate::dataset::DatasetName::default();
@@ -1288,6 +2116,7 @@ mod tests {
             &super::HitBatchConfig::new(
                 NonZeroUsize::new(2).expect("2 is positive"),
                 NonZeroUsize::new(4).expect("4 is positive"),
+                options,
             )
             .expect("4 batches fit below the hit root"),
         )

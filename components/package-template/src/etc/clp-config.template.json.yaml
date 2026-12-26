@@ -94,8 +94,16 @@ telemetry:
 ##  query_task_max_retry: 1
 ##  result_polling_interval_millisecs: 100
 ##  termination_timeout_secs: 30
-##  # Initial archive batch size for adaptive top-N searches. Must be positive.
+##  # Archives dispatched after the first batch of a top-N search: "adaptive" or "all_remaining".
+##  top_n_batch_policy: "adaptive"
+##  # Values that the running archive searches of a top-N search share, so that they can skip
+##  # archives that can't contribute: "none", "min_sum", "cutoff", or "nth_largest".
+##  top_n_hit_aggregators: "none"
+##  # Number of archives in the first batch of a top-N search. Must be positive.
 ##  top_n_initial_batch_size: 4
+##  # Maximum number of ranges in which an archive search describes its results if
+##  # `top_n_hit_aggregators` is "nth_largest". Must be between 1 and 64.
+##  top_n_max_hit_ranges: 8
 #
 #results_cache:
 #  host: "localhost"
