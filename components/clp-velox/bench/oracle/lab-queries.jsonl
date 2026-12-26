@@ -1,0 +1,6 @@
+{"id": "LAB-Q1", "where": "attr.tickets IS NOT NULL", "fields": ["id"]}
+{"id": "LAB-Q2", "where": "id = 22419", "fields": ["id"]}
+{"id": "LAB-Q3", "where": "attr.message.msg LIKE 'log_release%' AND attr.message.session_name = 'connection'", "fields": ["id"]}
+{"id": "LAB-Q4", "where": "ctx = 'initandlisten' AND (msg != 'WiredTiger message' OR attr.message.msg LIKE 'log_remove%')", "fields": ["id"]}
+{"id": "LAB-Q5", "where": "c = 'WTWRTLOG' AND attr.message.ts_sec > 1679490000", "fields": ["id"]}
+{"id": "LAB-Q6", "where": "ctx = 'FlowControlRefresher' AND attr.numTrimmed = 0", "fields": ["id"]}

@@ -1,0 +1,660 @@
+{
+  "format": 1,
+  "dataset": {
+    "name": "mongodb",
+    "timestamp_key": "t.$date",
+    "events": 186287600,
+    "begin_ms": 1679456094576,
+    "end_ms": 1679494730756
+  },
+  "queries": [
+    {
+      "id": "A1",
+      "name": "count-all",
+      "purpose": "Lower bound of the whole path: every event matches and no column is read.",
+      "aggregates": [
+        {
+          "function": "count",
+          "column": null,
+          "column_type": null
+        }
+      ],
+      "kql": "*",
+      "time_range_ms": null,
+      "presto_sql": "SELECT COUNT(*) FROM clp.default.mongodb",
+      "oracle_where": null,
+      "lab_filter": null,
+      "form_differences": "None. A table scan without columns still has to report the number of rows of each batch.",
+      "expected": {
+        "matched_events": 186287600,
+        "values": [
+          186287600
+        ]
+      }
+    },
+    {
+      "id": "A2",
+      "name": "sum-every-event",
+      "purpose": "One aggregate over a column that every event has: the most values that one aggregate can read here.",
+      "aggregates": [
+        {
+          "function": "sum",
+          "column": "id",
+          "column_type": "BIGINT"
+        }
+      ],
+      "kql": "*",
+      "time_range_ms": null,
+      "presto_sql": "SELECT SUM(id) FROM clp.default.mongodb",
+      "oracle_where": null,
+      "lab_filter": null,
+      "form_differences": "None. The column has integers only and is never missing.",
+      "expected": {
+        "matched_events": 186287600,
+        "values": [
+          97106390114479
+        ]
+      }
+    },
+    {
+      "id": "A3",
+      "name": "all-functions-quarter",
+      "purpose": "All four functions over one column that 29 % of the events have. The other events must count for COUNT(*) but not for COUNT(x).",
+      "aggregates": [
+        {
+          "function": "count",
+          "column": null,
+          "column_type": null
+        },
+        {
+          "function": "count",
+          "column": "attr.snapshotId",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "sum",
+          "column": "attr.snapshotId",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "min",
+          "column": "attr.snapshotId",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "max",
+          "column": "attr.snapshotId",
+          "column_type": "BIGINT"
+        }
+      ],
+      "kql": "*",
+      "time_range_ms": null,
+      "presto_sql": "SELECT COUNT(*), COUNT(attr.snapshotId), SUM(attr.snapshotId), MIN(attr.snapshotId), MAX(attr.snapshotId) FROM clp.default.mongodb",
+      "oracle_where": null,
+      "lab_filter": null,
+      "form_differences": "None, if both sides return a missing field as NULL. COUNT(*) and COUNT(x) differ on purpose.",
+      "expected": {
+        "matched_events": 186287600,
+        "values": [
+          186287600,
+          54527795,
+          2432762592223816,
+          2,
+          87162169
+        ]
+      }
+    },
+    {
+      "id": "A4",
+      "name": "sum-few-percent",
+      "purpose": "One aggregate over a column that 5 % of the events have, with many zeros and small values. Without a filter, 95 % of the rows give NULL.",
+      "aggregates": [
+        {
+          "function": "sum",
+          "column": "attr.durationMillis",
+          "column_type": "BIGINT"
+        }
+      ],
+      "kql": "*",
+      "time_range_ms": null,
+      "presto_sql": "SELECT SUM(attr.durationMillis) FROM clp.default.mongodb",
+      "oracle_where": null,
+      "lab_filter": null,
+      "form_differences": "None.",
+      "expected": {
+        "matched_events": 186287600,
+        "values": [
+          1519047
+        ]
+      }
+    },
+    {
+      "id": "A5",
+      "name": "several-columns",
+      "purpose": "Eight aggregates over four columns that 3 to 5 % of the events have: the cost of more columns compared with A4. attr.opId is in other events than the three others.",
+      "aggregates": [
+        {
+          "function": "count",
+          "column": "attr.durationMillis",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "sum",
+          "column": "attr.durationMillis",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "max",
+          "column": "attr.durationMillis",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "sum",
+          "column": "attr.reslen",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "min",
+          "column": "attr.reslen",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "max",
+          "column": "attr.reslen",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "max",
+          "column": "attr.opId",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "sum",
+          "column": "attr.flowControl.timeAcquiringMicros",
+          "column_type": "BIGINT"
+        }
+      ],
+      "kql": "*",
+      "time_range_ms": null,
+      "presto_sql": "SELECT COUNT(attr.durationMillis), SUM(attr.durationMillis), MAX(attr.durationMillis), SUM(attr.reslen), MIN(attr.reslen), MAX(attr.reslen), MAX(attr.opId), SUM(attr.flowControl.timeAcquiringMicros) FROM clp.default.mongodb",
+      "oracle_where": null,
+      "lab_filter": null,
+      "form_differences": "None.",
+      "expected": {
+        "matched_events": 186287600,
+        "values": [
+          9257993,
+          1519047,
+          7076,
+          5137347493,
+          38,
+          1993,
+          9257537,
+          10316377
+        ]
+      }
+    },
+    {
+      "id": "A6",
+      "name": "very-rare-column",
+      "purpose": "A column that only 541 of 186 million events have. Values are above the 32-bit range. Without a filter all rows are scanned; with projection only, the share of useful rows is almost zero.",
+      "aggregates": [
+        {
+          "function": "count",
+          "column": "attr.data.dataSize",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "sum",
+          "column": "attr.data.dataSize",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "min",
+          "column": "attr.data.dataSize",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "max",
+          "column": "attr.data.dataSize",
+          "column_type": "BIGINT"
+        }
+      ],
+      "kql": "*",
+      "time_range_ms": null,
+      "presto_sql": "SELECT COUNT(attr.data.dataSize), SUM(attr.data.dataSize), MIN(attr.data.dataSize), MAX(attr.data.dataSize) FROM clp.default.mongodb",
+      "oracle_where": null,
+      "lab_filter": null,
+      "form_differences": "None. An archive without the column gives NULL, and must not fail.",
+      "expected": {
+        "matched_events": 186287600,
+        "values": [
+          541,
+          573428237260,
+          0,
+          5839398004
+        ]
+      }
+    },
+    {
+      "id": "F1",
+      "name": "lab-q1-exists",
+      "purpose": "Filter on the existence of the aggregated column (0.02 % of the events): only a few schemas are read. Compared with A6, it shows what a filter saves for a rare column.",
+      "aggregates": [
+        {
+          "function": "sum",
+          "column": "attr.tickets",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "min",
+          "column": "attr.tickets",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "max",
+          "column": "attr.tickets",
+          "column_type": "BIGINT"
+        }
+      ],
+      "kql": "attr.tickets: *",
+      "time_range_ms": null,
+      "presto_sql": "SELECT SUM(attr.tickets), MIN(attr.tickets), MAX(attr.tickets) FROM clp.default.mongodb WHERE attr.tickets IS NOT NULL",
+      "oracle_where": "attr.tickets IS NOT NULL",
+      "lab_filter": "Q1",
+      "form_differences": "KQL asks whether the field exists, SQL whether it isn't NULL. They differ for a JSON null, which this field never has. The connector sends NOT NOT attr.tickets: *.",
+      "expected": {
+        "matched_events": 38611,
+        "values": [
+          38610994797076,
+          999999354,
+          1000000000
+        ]
+      }
+    },
+    {
+      "id": "F2",
+      "name": "lab-q2-no-values",
+      "purpose": "Rows match, but none has the aggregated field: COUNT(*) is large, COUNT(x) is 0 and SUM is NULL, not 0.",
+      "aggregates": [
+        {
+          "function": "count",
+          "column": null,
+          "column_type": null
+        },
+        {
+          "function": "count",
+          "column": "attr.reslen",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "sum",
+          "column": "attr.reslen",
+          "column_type": "BIGINT"
+        }
+      ],
+      "kql": "id: 22419",
+      "time_range_ms": null,
+      "presto_sql": "SELECT COUNT(*), COUNT(attr.reslen), SUM(attr.reslen) FROM clp.default.mongodb WHERE id = 22419",
+      "oracle_where": "id = 22419",
+      "lab_filter": "Q2",
+      "form_differences": "None. The field has integers only, so KQL's match of a number in a string can't occur.",
+      "expected": {
+        "matched_events": 336293,
+        "values": [
+          336293,
+          0,
+          null
+        ]
+      }
+    },
+    {
+      "id": "F6",
+      "name": "and-or-not",
+      "purpose": "A filter with AND, OR and NOT over numeric fields that matches only a handful of events: almost all of the time is spent on finding them. Each of the conditions changes the result.",
+      "aggregates": [
+        {
+          "function": "count",
+          "column": null,
+          "column_type": null
+        },
+        {
+          "function": "sum",
+          "column": "attr.durationMillis",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "max",
+          "column": "attr.durationMillis",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "sum",
+          "column": "attr.reslen",
+          "column_type": "BIGINT"
+        }
+      ],
+      "kql": "attr.durationMillis >= 100 AND (NOT attr.reslen: 45 OR attr.numYields > 0)",
+      "time_range_ms": null,
+      "presto_sql": "SELECT COUNT(*), SUM(attr.durationMillis), MAX(attr.durationMillis), SUM(attr.reslen) FROM clp.default.mongodb WHERE attr.durationMillis >= 100 AND (attr.reslen != 45 OR attr.numYields > 0)",
+      "oracle_where": "attr.durationMillis >= 100 AND (attr.reslen != 45 OR attr.numYields > 0)",
+      "lab_filter": null,
+      "form_differences": "None expected. NOT attr.reslen: 45 matches only events that have the field, as != does in SQL. An engine that also matches events without the field finds 125 events, see bench/oracle/check-filters.jsonl.",
+      "expected": {
+        "matched_events": 124,
+        "values": [
+          124,
+          57762,
+          7076,
+          110699
+        ]
+      }
+    },
+    {
+      "id": "F7",
+      "name": "selective-newest",
+      "purpose": "One comparison that matches 0.03 % of the events, with aggregates over another column and over the filtered one.",
+      "aggregates": [
+        {
+          "function": "count",
+          "column": null,
+          "column_type": null
+        },
+        {
+          "function": "sum",
+          "column": "attr.message.ts_usec",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "min",
+          "column": "attr.message.ts_sec",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "max",
+          "column": "attr.message.ts_sec",
+          "column_type": "BIGINT"
+        }
+      ],
+      "kql": "attr.message.ts_sec > 1679490000",
+      "time_range_ms": null,
+      "presto_sql": "SELECT COUNT(*), SUM(attr.message.ts_usec), MIN(attr.message.ts_sec), MAX(attr.message.ts_sec) FROM clp.default.mongodb WHERE attr.message.ts_sec > 1679490000",
+      "oracle_where": "attr.message.ts_sec > 1679490000",
+      "lab_filter": null,
+      "form_differences": "None. attr.message.ts_sec is an ordinary integer and not the timestamp key, so neither side can leave out archives by time.",
+      "expected": {
+        "matched_events": 53053,
+        "values": [
+          53053,
+          26251171814,
+          1679490001,
+          1679494730
+        ]
+      }
+    },
+    {
+      "id": "F8",
+      "name": "broad-numeric-filter",
+      "purpose": "A filter on a column that every event has, which keeps 62 % of the events: the cost of evaluating a filter that saves little, compared with A3. It keeps half of the values of the aggregated column.",
+      "aggregates": [
+        {
+          "function": "count",
+          "column": null,
+          "column_type": null
+        },
+        {
+          "function": "sum",
+          "column": "attr.snapshotId",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "min",
+          "column": "attr.snapshotId",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "max",
+          "column": "attr.snapshotId",
+          "column_type": "BIGINT"
+        }
+      ],
+      "kql": "id < 22414",
+      "time_range_ms": null,
+      "presto_sql": "SELECT COUNT(*), SUM(attr.snapshotId), MIN(attr.snapshotId), MAX(attr.snapshotId) FROM clp.default.mongodb WHERE id < 22414",
+      "oracle_where": "id < 22414",
+      "lab_filter": null,
+      "form_differences": "None. Every event has the field, and it has integers only.",
+      "expected": {
+        "matched_events": 116295170,
+        "values": [
+          116295170,
+          1216665993830823,
+          2,
+          87162169
+        ]
+      }
+    },
+    {
+      "id": "V1",
+      "name": "filter-on-aggregated-column",
+      "purpose": "The filter reads the column that is aggregated and keeps about 1 % of its values: the typical question for slow operations.",
+      "aggregates": [
+        {
+          "function": "count",
+          "column": null,
+          "column_type": null
+        },
+        {
+          "function": "sum",
+          "column": "attr.durationMillis",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "min",
+          "column": "attr.durationMillis",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "max",
+          "column": "attr.durationMillis",
+          "column_type": "BIGINT"
+        }
+      ],
+      "kql": "attr.durationMillis >= 2",
+      "time_range_ms": null,
+      "presto_sql": "SELECT COUNT(*), SUM(attr.durationMillis), MIN(attr.durationMillis), MAX(attr.durationMillis) FROM clp.default.mongodb WHERE attr.durationMillis >= 2",
+      "oracle_where": "attr.durationMillis >= 2",
+      "lab_filter": null,
+      "form_differences": "None.",
+      "expected": {
+        "matched_events": 117198,
+        "values": [
+          117198,
+          366425,
+          2,
+          7076
+        ]
+      }
+    },
+    {
+      "id": "T1",
+      "name": "one-hour",
+      "purpose": "A time range of one hour without another filter. Archives outside of it should cost nothing.",
+      "aggregates": [
+        {
+          "function": "count",
+          "column": null,
+          "column_type": null
+        },
+        {
+          "function": "sum",
+          "column": "attr.reslen",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "max",
+          "column": "attr.reslen",
+          "column_type": "BIGINT"
+        }
+      ],
+      "kql": "*",
+      "time_range_ms": {
+        "begin": 1679461200000,
+        "end": 1679464799999
+      },
+      "presto_sql": "SELECT COUNT(*), SUM(attr.reslen), MAX(attr.reslen) FROM clp.default.mongodb WHERE t.\"$date\" BETWEEN TIMESTAMP '2023-03-22 05:00:00.000' AND TIMESTAMP '2023-03-22 05:59:59.999'",
+      "oracle_where": "@t.$date >= 1679461200000 AND @t.$date <= 1679464799999",
+      "lab_filter": null,
+      "form_differences": "The session's time zone must be UTC, because the literals have none. Both ends are included. The dataset's timestamps have milliseconds, so nothing is lost by Presto's precision. The connector turns the range into a KQL filter and also uses it to select archives; clp-s takes it as --tge and --tle.",
+      "expected": {
+        "matched_events": 37041237,
+        "values": [
+          37041237,
+          72513751,
+          304
+        ]
+      }
+    },
+    {
+      "id": "T2",
+      "name": "ten-minutes-filtered",
+      "purpose": "A narrow time range together with a filter on a value: few events match, so the fixed costs of a query and of each archive dominate. How many archives the time range leaves out depends on how the ingestion grouped the raw files.",
+      "aggregates": [
+        {
+          "function": "count",
+          "column": null,
+          "column_type": null
+        },
+        {
+          "function": "sum",
+          "column": "attr.durationMillis",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "max",
+          "column": "attr.durationMillis",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "min",
+          "column": "attr.reslen",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "max",
+          "column": "attr.reslen",
+          "column_type": "BIGINT"
+        }
+      ],
+      "kql": "attr.durationMillis >= 1",
+      "time_range_ms": {
+        "begin": 1679464800000,
+        "end": 1679465399999
+      },
+      "presto_sql": "SELECT COUNT(*), SUM(attr.durationMillis), MAX(attr.durationMillis), MIN(attr.reslen), MAX(attr.reslen) FROM clp.default.mongodb WHERE attr.durationMillis >= 1 AND t.\"$date\" BETWEEN TIMESTAMP '2023-03-22 06:00:00.000' AND TIMESTAMP '2023-03-22 06:09:59.999'",
+      "oracle_where": "attr.durationMillis >= 1 AND @t.$date >= 1679464800000 AND @t.$date <= 1679465399999",
+      "lab_filter": null,
+      "form_differences": "As for T1.",
+      "expected": {
+        "matched_events": 72015,
+        "values": [
+          72015,
+          72771,
+          249,
+          45,
+          45
+        ]
+      }
+    },
+    {
+      "id": "E1",
+      "name": "nothing-matches",
+      "purpose": "The column exists in every archive, but no value passes the filter: COUNT is 0, and the others are NULL.",
+      "aggregates": [
+        {
+          "function": "count",
+          "column": null,
+          "column_type": null
+        },
+        {
+          "function": "count",
+          "column": "attr.durationMillis",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "sum",
+          "column": "attr.durationMillis",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "min",
+          "column": "attr.durationMillis",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "max",
+          "column": "attr.durationMillis",
+          "column_type": "BIGINT"
+        }
+      ],
+      "kql": "attr.durationMillis > 1000000",
+      "time_range_ms": null,
+      "presto_sql": "SELECT COUNT(*), COUNT(attr.durationMillis), SUM(attr.durationMillis), MIN(attr.durationMillis), MAX(attr.durationMillis) FROM clp.default.mongodb WHERE attr.durationMillis > 1000000",
+      "oracle_where": "attr.durationMillis > 1000000",
+      "lab_filter": null,
+      "form_differences": "None. Presto returns one row for an aggregation without GROUP BY, also without input.",
+      "expected": {
+        "matched_events": 0,
+        "values": [
+          0,
+          0,
+          null,
+          null,
+          null
+        ]
+      }
+    },
+    {
+      "id": "M1",
+      "name": "mixed-type-and-negative",
+      "purpose": "A field that is an integer in 10,404,469 events and a string in 4, and a field with negative values only. The strings must be left out, not converted and not an error.",
+      "aggregates": [
+        {
+          "function": "count",
+          "column": "attr.writeConcern.w",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "sum",
+          "column": "attr.writeConcern.w",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "sum",
+          "column": "attr.replOpTime.t",
+          "column_type": "BIGINT"
+        },
+        {
+          "function": "min",
+          "column": "attr.replOpTime.t",
+          "column_type": "BIGINT"
+        }
+      ],
+      "kql": "*",
+      "time_range_ms": null,
+      "presto_sql": "SELECT COUNT(CLP_GET_BIGINT('attr.writeConcern.w')), SUM(CLP_GET_BIGINT('attr.writeConcern.w')), SUM(attr.replOpTime.t), MIN(attr.replOpTime.t) FROM clp.default.mongodb",
+      "oracle_where": null,
+      "lab_filter": null,
+      "form_differences": "Yes, for the plain column attr.writeConcern.w: with clp.polymorphic-type-enabled it becomes w_bigint and w_varchar, and without it one type hides the other. CLP_GET_BIGINT names the type, so it means the same as our BIGINT column. A COUNT over all types would be 10,404,473.",
+      "expected": {
+        "matched_events": 186287600,
+        "values": [
+          10404469,
+          10404469,
+          -5202241,
+          -1
+        ]
+      }
+    }
+  ]
+}

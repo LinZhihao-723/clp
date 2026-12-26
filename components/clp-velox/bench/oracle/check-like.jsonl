@@ -1,0 +1,1 @@
+{"id": "LAB-Q4 with _ as any character", "where": "ctx = 'initandlisten' AND (msg != 'WiredTiger message' OR (attr.message.msg LIKE 'log%' AND attr.message.msg LIKE '%remove%'))", "fields": ["id"]}

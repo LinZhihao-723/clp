@@ -1,0 +1,14 @@
+# The base of all native workers. cluster.sh adds the name, the CPU and the node's configuration of each.
+services:
+  worker:
+    image: "${NATIVE_WORKER_IMAGE}"
+    depends_on:
+      coordinator: {condition: "service_healthy"}
+      install-worker-plugin: {condition: "service_completed_successfully"}
+    volumes:
+      - "worker-plugin:/opt/presto-server/plugin/clp:ro"
+      # The database says that the archives are in /var/data/archives/<dataset>.
+      - "${ARCHIVES}/archives:/var/data/archives:ro"
+    cpus: 1
+    mem_limit: "${WORKER_MEMORY}"
+    memswap_limit: "${WORKER_MEMORY}"

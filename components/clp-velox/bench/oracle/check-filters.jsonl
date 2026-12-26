@@ -1,0 +1,5 @@
+{"id": "F6 without the condition on attr.numYields", "where": "attr.durationMillis >= 100 AND attr.reslen != 45", "fields": ["id"]}
+{"id": "F6 without the condition on attr.reslen", "where": "attr.durationMillis >= 100 AND attr.numYields > 0", "fields": ["id"]}
+{"id": "F6 with only attr.durationMillis", "where": "attr.durationMillis >= 100", "fields": ["id"]}
+{"id": "F6 if NOT matched events without attr.reslen", "where": "attr.durationMillis >= 100 AND (attr.reslen IS NULL OR attr.reslen != 45 OR attr.numYields > 0)", "fields": ["id"]}
+{"id": "F8 among the events with attr.snapshotId", "where": "id < 22414 AND attr.snapshotId IS NOT NULL", "fields": ["attr.snapshotId"]}

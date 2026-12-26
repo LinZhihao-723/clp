@@ -1,0 +1,63 @@
+# MariaDB with the saved metadata and a Java coordinator with the CLP connector. cluster.sh sets the variables, writes
+# the configuration, and adds one service per worker from worker.yaml. The layout follows
+# integration-tests/docker-compose.yaml of the connector at cbe063b.
+name: "${PRESTO_PROJECT:?use cluster.sh}"
+
+volumes:
+  database:
+  coordinator-plugin:
+  worker-plugin:
+
+services:
+  database:
+    image: "${DATABASE_IMAGE}"
+    command: ["--innodb-buffer-pool-size=64M", "--performance-schema=OFF"]
+    environment:
+      MYSQL_ROOT_PASSWORD: "bench"
+      MYSQL_DATABASE: "clp-db"
+      MYSQL_USER: "clp"
+      MYSQL_PASSWORD: "bench"
+    volumes:
+      - "database:/var/lib/mysql"
+      - "${ARCHIVES}/clp-metadata-schema.sql:/docker-entrypoint-initdb.d/1-schema.sql:ro"
+      - "${ARCHIVES}/clp-metadata.sql:/docker-entrypoint-initdb.d/2-rows.sql:ro"
+    cpuset: "${CONTROL_CPUSET}"
+    mem_limit: "${DATABASE_MEMORY}"
+    memswap_limit: "${DATABASE_MEMORY}"
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: "2s"
+      timeout: "3s"
+      retries: 60
+
+  install-coordinator-plugin:
+    image: "${CONNECTOR_IMAGE}"
+    environment: {COORDINATOR_PLUGIN_INSTALL_PATH: "/out"}
+    volumes: ["coordinator-plugin:/out"]
+    network_mode: "none"
+    mem_limit: "256m"
+
+  install-worker-plugin:
+    image: "${CONNECTOR_IMAGE}"
+    environment: {WORKER_PLUGIN_INSTALL_PATH: "/out"}
+    volumes: ["worker-plugin:/out"]
+    network_mode: "none"
+    mem_limit: "256m"
+
+  coordinator:
+    image: "${COORDINATOR_IMAGE}"
+    depends_on:
+      database: {condition: "service_healthy"}
+      install-coordinator-plugin: {condition: "service_completed_successfully"}
+    volumes:
+      - "coordinator-plugin:/opt/presto-server/plugin/clp:ro"
+      - "${PRESTO_STATE}/coordinator:/opt/presto-server/etc:ro"
+    ports: ["127.0.0.1:${PRESTO_PORT}:8080"]
+    cpuset: "${CONTROL_CPUSET}"
+    mem_limit: "${COORDINATOR_MEMORY}"
+    memswap_limit: "${COORDINATOR_MEMORY}"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/v1/info/state | grep -q ACTIVE"]
+      interval: "3s"
+      timeout: "3s"
+      retries: 60
