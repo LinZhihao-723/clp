@@ -93,8 +93,33 @@ public:
                   m_stream_offset{stream_offset},
                   m_num_messages{num_messages} {}
 
+        /**
+         * Constructs metadata for a schema table with a stream for each column.
+         *
+         * @param first_stream_id
+         * @param num_columns
+         * @param num_messages
+         * @return The metadata.
+         */
+        [[nodiscard]] static auto
+        create_split(size_t first_stream_id, size_t num_columns, uint64_t num_messages)
+                -> SchemaMetadata {
+            SchemaMetadata metadata{first_stream_id, 0, num_messages};
+            metadata.m_num_column_streams = num_columns;
+            return metadata;
+        }
+
         // Methods
+        /**
+         * @return The ID of the table's stream, or of its first column's stream if every column has
+         * its own.
+         */
         [[nodiscard]] auto stream_id() const -> size_t { return m_stream_id; }
+
+        /**
+         * @return The number of columns if every column has its own stream, or 0 otherwise.
+         */
+        [[nodiscard]] auto num_column_streams() const -> size_t { return m_num_column_streams; }
 
         [[nodiscard]] auto stream_offset() const -> size_t { return m_stream_offset; }
 
@@ -112,6 +137,15 @@ public:
         size_t m_stream_offset{0};
         uint64_t m_num_messages{0};
         size_t m_uncompressed_size{0};
+        size_t m_num_column_streams{0};
+    };
+
+    /**
+     * Where a column is in a buffer.
+     */
+    struct ColumnSpan {
+        size_t offset{0};
+        size_t size{0};
     };
 
     /**
@@ -275,6 +309,28 @@ public:
      * @param uncompressed_size
      */
     void load(std::shared_ptr<char[]> stream_buffer, size_t offset, size_t uncompressed_size);
+
+    /**
+     * Loads some of the columns from a shared buffer. Reading a value of another column throws.
+     * @param stream_buffer
+     * @param column_spans The span of each column, or std::nullopt if it isn't in the buffer.
+     */
+    auto load_columns(
+            std::shared_ptr<char[]> stream_buffer,
+            std::vector<std::optional<ColumnSpan>> const& column_spans
+    ) -> void;
+
+    [[nodiscard]] auto get_column_id(size_t column_idx) const -> int32_t {
+        return m_columns.at(column_idx)->get_id();
+    }
+
+    /**
+     * @return The ID of the column marked as timestamp, or std::nullopt if there is none.
+     */
+    [[nodiscard]] auto get_timestamp_column_id() const -> std::optional<int32_t> {
+        return nullptr == m_timestamp_column ? std::nullopt
+                                             : std::optional{m_timestamp_column->get_id()};
+    }
 
     /**
      * @return the number of messages in the schema

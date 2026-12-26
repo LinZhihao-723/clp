@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <ranges>
 #include <sstream>
 #include <string_view>
 #include <utility>
@@ -41,6 +42,7 @@ void ArchiveWriter::open(ArchiveWriterOption const& option) {
     m_print_archive_stats = option.print_archive_stats;
     m_single_file_archive = option.single_file_archive;
     m_min_table_size = option.min_table_size;
+    m_column_stream_min_table_size = option.column_stream_min_table_size;
     m_archives_dir = option.archives_dir;
     m_authoritative_timestamp = option.authoritative_timestamp;
     m_authoritative_timestamp_namespace = option.authoritative_timestamp_namespace;
@@ -190,6 +192,7 @@ auto ArchiveWriter::close(bool is_split) -> ArchiveStats {
     m_authoritative_timestamp_namespace.clear();
     m_matched_timestamp_prefix_length = 0ULL;
     m_matched_timestamp_prefix_node_id = constants::cRootNodeId;
+    m_has_column_streams = false;
     return archive_stats;
 }
 
@@ -298,7 +301,7 @@ void ArchiveWriter::write_archive_files(
 
 void ArchiveWriter::write_archive_header(FileWriter& archive_writer, size_t metadata_section_size) {
     ArchiveHeader header{
-            cArchiveVersion,
+            m_has_column_streams ? cColumnStreamsFormat : cArchiveVersion,
             m_uncompressed_size,
             m_compressed_size,
             static_cast<uint32_t>(metadata_section_size),
@@ -433,11 +436,14 @@ std::pair<size_t, size_t> ArchiveWriter::store_tables() {
      * Packed stream metadata schema
      * ------------------------------
      * Schema tables are packed into a series of compression streams. Each of those compression
-     * streams is identified by a 64 bit stream id. In the first half of the metadata we identify
-     * how many streams there are, and the offset into the file where each compression stream can
-     * be found. In the second half of the metadata we record how many schema tables there are,
-     * which compression stream they belong to, the offset into that compression stream where
-     * they can be found, and how many messages that schema table contains.
+     * streams is identified by a 64 bit stream id. A schema table either has a compression stream
+     * for each of its columns, or is stored in one that it can share with other schema tables. In
+     * the first section of the metadata we identify how many streams there are, and the offset into
+     * the file where each compression stream can be found. In the second section we record the
+     * schema tables with a compression stream for each column. In the third section we record how
+     * many other schema tables there are, which compression stream they belong to, the offset into
+     * that compression stream where they can be found, and how many messages that schema table
+     * contains.
      *
      * Section 1: Compression Streams Metadata
      * - Contains metadata about each compression stream.
@@ -446,12 +452,20 @@ std::pair<size_t, size_t> ArchiveWriter::store_tables() {
      *   - For each stream:
      *     - Offset into the file: <64-bit integer>
      *     - Uncompressed size: <64-bit integer>
-     *   - Number of separate column schemas: <64-bit integer>
-     *     It is always 0 in the current implementation.
-     *   - Undefined section for separate column schemas, reserved for future support.
      *
-     * Section 2: Schema Tables Metadata
-     * - Contains metadata about schema tables associated with each compression stream.
+     * Section 2: Separate Column Schemas Metadata
+     * - Contains metadata about schema tables with a compression stream for each column. Their
+     *   streams come first, in the order of the tables and of the columns in each table.
+     * - Structure:
+     *   - Number of separate column schemas: <64-bit integer>
+     *   - For each separate column schema:
+     *     - Schema ID: <32-bit integer>
+     *     - Number of messages: <64-bit integer>
+     *     - Stream ID of the first column: <64-bit integer>
+     *     - Number of columns: <64-bit integer>
+     *
+     * Section 3: Schema Tables Metadata
+     * - Contains metadata about the other schema tables.
      * - Structure:
      *   - Number of schema tables: <64-bit integer>
      *   - For each schema table:
@@ -460,16 +474,16 @@ std::pair<size_t, size_t> ArchiveWriter::store_tables() {
      *     - Schema ID: <32-bit integer>
      *     - Number of messages: <64-bit integer>
      *
-     * We buffer the first half of the metadata in the "stream_metadata" vector, and the second half
-     * of the metadata in the "schema_metadata" vector as we compress the tables. The metadata is
-     * flushed once all of the schema tables have been compressed.
+     * We buffer the sections in the "stream_metadata", "split_schema_metadata" and
+     * "schema_metadata" vectors as we compress the tables. The metadata is flushed once all of the
+     * schema tables have been compressed.
      */
     using schema_map_it = decltype(m_id_to_schema_writer)::iterator;
     std::vector<schema_map_it> schemas;
     std::vector<StreamMetadata> stream_metadata;
+    std::vector<SplitSchemaMetadata> split_schema_metadata;
     std::vector<SchemaMetadata> schema_metadata;
 
-    schema_metadata.reserve(m_id_to_schema_writer.size());
     schemas.reserve(m_id_to_schema_writer.size());
     for (auto it = m_id_to_schema_writer.begin(); it != m_id_to_schema_writer.end(); ++it) {
         schemas.push_back(it);
@@ -480,11 +494,44 @@ std::pair<size_t, size_t> ArchiveWriter::store_tables() {
     };
     std::sort(schemas.begin(), schemas.end(), comp);
 
+    auto const shared_schemas_begin{
+            std::ranges::find_if(schemas, [&](schema_map_it const& it) -> bool {
+                return false == m_column_stream_min_table_size.has_value()
+                       || it->second->get_total_uncompressed_size()
+                                  < m_column_stream_min_table_size.value()
+                       || 0 == it->second->get_num_columns();
+            })
+    };
+    for (auto const& it : std::ranges::subrange{schemas.begin(), shared_schemas_begin}) {
+        auto const num_columns{it->second->get_num_columns()};
+        split_schema_metadata.emplace_back(
+                it->first,
+                it->second->get_num_messages(),
+                stream_metadata.size(),
+                num_columns
+        );
+        for (size_t column_idx{0}; column_idx < num_columns; ++column_idx) {
+            auto const file_offset{m_tables_file_writer.get_pos()};
+            m_tables_compressor.open(m_tables_file_writer, m_compression_level);
+            it->second->store_column(column_idx, m_tables_compressor);
+            stream_metadata.emplace_back(
+                    file_offset,
+                    m_tables_compressor.get_uncompressed_stream_pos()
+            );
+            m_tables_compressor.close();
+        }
+    }
+    m_has_column_streams = false == split_schema_metadata.empty();
+
+    std::ranges::subrange const shared_schemas{shared_schemas_begin, schemas.end()};
+    schema_metadata.reserve(shared_schemas.size());
     uint64_t current_stream_offset{0};
-    uint64_t current_stream_id{0};
-    uint64_t current_table_file_offset{0};
-    m_tables_compressor.open(m_tables_file_writer, m_compression_level);
-    for (auto it : schemas) {
+    uint64_t current_stream_id{stream_metadata.size()};
+    uint64_t current_table_file_offset{m_tables_file_writer.get_pos()};
+    if (false == shared_schemas.empty()) {
+        m_tables_compressor.open(m_tables_file_writer, m_compression_level);
+    }
+    for (auto it : shared_schemas) {
         it->second->store(m_tables_compressor);
         schema_metadata.emplace_back(
                 current_stream_id,
@@ -494,14 +541,16 @@ std::pair<size_t, size_t> ArchiveWriter::store_tables() {
         );
         current_stream_offset += it->second->get_total_uncompressed_size();
 
-        if (current_stream_offset > m_min_table_size || schemas.size() == schema_metadata.size()) {
+        if (current_stream_offset > m_min_table_size
+            || shared_schemas.size() == schema_metadata.size())
+        {
             stream_metadata.emplace_back(current_table_file_offset, current_stream_offset);
             m_tables_compressor.close();
             current_stream_offset = 0;
             ++current_stream_id;
             current_table_file_offset = m_tables_file_writer.get_pos();
 
-            if (schemas.size() != schema_metadata.size()) {
+            if (shared_schemas.size() != schema_metadata.size()) {
                 m_tables_compressor.open(m_tables_file_writer, m_compression_level);
             }
         }
@@ -513,10 +562,15 @@ std::pair<size_t, size_t> ArchiveWriter::store_tables() {
         m_table_metadata_compressor.write_numeric_value(stream.uncompressed_size);
     }
 
-    // The current implementation doesn't store large tables as separate columns, so this is always
-    // zero.
-    uint64_t const num_separate_column_schemas{0};
-    m_table_metadata_compressor.write_numeric_value(num_separate_column_schemas);
+    m_table_metadata_compressor.write_numeric_value(
+            static_cast<uint64_t>(split_schema_metadata.size())
+    );
+    for (auto const& schema : split_schema_metadata) {
+        m_table_metadata_compressor.write_numeric_value(schema.schema_id);
+        m_table_metadata_compressor.write_numeric_value(schema.num_messages);
+        m_table_metadata_compressor.write_numeric_value(schema.first_stream_id);
+        m_table_metadata_compressor.write_numeric_value(schema.num_columns);
+    }
 
     m_table_metadata_compressor.write_numeric_value(static_cast<uint64_t>(schema_metadata.size()));
     for (auto& schema : schema_metadata) {

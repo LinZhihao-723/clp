@@ -99,6 +99,24 @@ private:
     int32_t m_id;
 };
 
+/**
+ * Stands in for the reader of a column that wasn't loaded. Reading a value throws.
+ */
+class UnloadedColumnReader : public BaseColumnReader {
+public:
+    // Constructor
+    explicit UnloadedColumnReader(int32_t id) : BaseColumnReader(id) {}
+
+    // Methods inherited from BaseColumnReader
+    auto load(BufferViewReader& reader, uint64_t num_messages) -> void override;
+
+    auto extract_value(uint64_t cur_message)
+            -> std::variant<int64_t, double, std::string, uint8_t> override;
+
+    auto extract_string_value_into_buffer(uint64_t cur_message, std::string& buffer)
+            -> void override;
+};
+
 class Int64ColumnReader : public BaseColumnReader {
 public:
     // Constructor

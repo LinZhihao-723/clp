@@ -148,6 +148,10 @@ public:
 
     size_t get_minimum_table_size() const { return m_minimum_table_size; }
 
+    [[nodiscard]] auto get_column_stream_min_table_size() const -> std::optional<size_t> {
+        return m_column_stream_min_table_size;
+    }
+
     std::vector<std::string> const& get_projection_columns() const { return m_projection_columns; }
 
     bool get_record_log_order() const { return false == m_disable_log_order; }
@@ -270,6 +274,7 @@ private:
     size_t m_target_ordered_chunk_size{};
     bool m_print_ordered_chunk_stats{false};
     size_t m_minimum_table_size{1ULL * 1024 * 1024};  // 1 MiB
+    std::optional<size_t> m_column_stream_min_table_size;
     bool m_disable_log_order{false};
     std::string m_mongodb_uri;
     std::string m_mongodb_collection;

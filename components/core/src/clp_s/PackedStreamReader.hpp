@@ -79,8 +79,32 @@ public:
      */
     void read_stream(size_t stream_id, std::shared_ptr<char[]>& buf, size_t& buf_size);
 
+    /**
+     * Decompresses a stream into the caller's buffer. The rules of `read_stream` for the order of
+     * streams also apply to this method.
+     * @param stream_id
+     * @param buf A buffer with room for the stream's uncompressed size.
+     */
+    auto read_stream_into(size_t stream_id, char* buf) -> void;
+
     [[nodiscard]] size_t get_uncompressed_stream_size(size_t stream_id) const {
         return m_stream_metadata.at(stream_id).uncompressed_size;
+    }
+
+    [[nodiscard]] auto get_num_streams() const -> size_t { return m_stream_metadata.size(); }
+
+    /**
+     * @return The number of bytes read from the tables section so far.
+     */
+    [[nodiscard]] auto get_num_compressed_bytes_read() const -> size_t {
+        return m_num_compressed_bytes_read;
+    }
+
+    /**
+     * @return The number of bytes of the tables section decompressed so far.
+     */
+    [[nodiscard]] auto get_num_decompressed_bytes() const -> size_t {
+        return m_num_decompressed_bytes;
     }
 
 private:
@@ -91,6 +115,14 @@ private:
         ReadingPackedStreams
     };
 
+    /**
+     * Checks that a stream can be read next, and marks it as read.
+     * @param stream_id
+     */
+    auto advance_to_stream(size_t stream_id) -> void;
+
+    auto decompress_stream(size_t stream_id, char* buf) -> void;
+
     std::vector<PackedStreamMetadata> m_stream_metadata;
     std::shared_ptr<ArchiveReaderAdaptor> m_adaptor;
     std::unique_ptr<clp::ReaderInterface> m_packed_stream_reader;
@@ -98,6 +130,8 @@ private:
     PackedStreamReaderState m_state{PackedStreamReaderState::Uninitialized};
     size_t m_begin_offset{};
     size_t m_prev_stream_id{0ULL};
+    size_t m_num_compressed_bytes_read{0};
+    size_t m_num_decompressed_bytes{0};
 };
 }  // namespace clp_s
 

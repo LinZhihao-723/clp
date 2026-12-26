@@ -1,6 +1,7 @@
 #ifndef CLP_S_SCHEMAWRITER_HPP
 #define CLP_S_SCHEMAWRITER_HPP
 
+#include <cstddef>
 #include <memory>
 #include <vector>
 
@@ -43,6 +44,15 @@ public:
      * @param compressor
      */
     void store(ZstdCompressor& compressor);
+
+    /**
+     * Stores a single column to disk.
+     * @param column_idx
+     * @param compressor
+     */
+    auto store_column(size_t column_idx, ZstdCompressor& compressor) -> void;
+
+    [[nodiscard]] auto get_num_columns() const -> size_t { return m_columns.size(); }
 
     uint64_t get_num_messages() const { return m_num_messages; }
 

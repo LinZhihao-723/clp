@@ -42,6 +42,7 @@ struct ArchiveWriterOption {
     bool print_archive_stats;
     bool single_file_archive;
     size_t min_table_size;
+    std::optional<size_t> column_stream_min_table_size;
     std::vector<std::string> authoritative_timestamp;
     std::string authoritative_timestamp_namespace;
     ClpFlavour flavour{ClpFlavour::Clps};
@@ -153,6 +154,24 @@ public:
         uint64_t stream_offset{};
         int32_t schema_id{};
         uint64_t num_messages{};
+    };
+
+    struct SplitSchemaMetadata {
+        SplitSchemaMetadata(
+                int32_t schema_id,
+                uint64_t num_messages,
+                uint64_t first_stream_id,
+                uint64_t num_columns
+        )
+                : schema_id{schema_id},
+                  num_messages{num_messages},
+                  first_stream_id{first_stream_id},
+                  num_columns{num_columns} {}
+
+        int32_t schema_id{};
+        uint64_t num_messages{};
+        uint64_t first_stream_id{};
+        uint64_t num_columns{};
     };
 
     // Constructor
@@ -463,6 +482,8 @@ private:
     bool m_print_archive_stats{};
     bool m_single_file_archive{};
     size_t m_min_table_size{};
+    std::optional<size_t> m_column_stream_min_table_size;
+    bool m_has_column_streams{false};
 
     std::vector<std::string> m_authoritative_timestamp;
     std::string m_authoritative_timestamp_namespace;

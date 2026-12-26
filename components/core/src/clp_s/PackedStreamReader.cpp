@@ -98,13 +98,32 @@ void PackedStreamReader::close() {
     m_adaptor.reset();
     m_prev_stream_id = 0ULL;
     m_begin_offset = 0ULL;
+    m_num_compressed_bytes_read = 0;
+    m_num_decompressed_bytes = 0;
     m_stream_metadata.clear();
     m_state = PackedStreamReaderState::Uninitialized;
 }
 
 void
 PackedStreamReader::read_stream(size_t stream_id, std::shared_ptr<char[]>& buf, size_t& buf_size) {
-    constexpr size_t cDecompressorFileReadBufferCapacity = 64 * 1024;  // 64 KiB
+    advance_to_stream(stream_id);
+
+    auto const uncompressed_size{m_stream_metadata[stream_id].uncompressed_size};
+    if (nullptr == buf || buf_size < uncompressed_size) {
+        // make_shared is supposed to work here for c++20, but it seems like the compiler version
+        // we use doesn't support it, so we convert a unique_ptr to a shared_ptr instead.
+        buf = std::make_unique<char[]>(uncompressed_size);
+        buf_size = uncompressed_size;
+    }
+    decompress_stream(stream_id, buf.get());
+}
+
+auto PackedStreamReader::read_stream_into(size_t stream_id, char* buf) -> void {
+    advance_to_stream(stream_id);
+    decompress_stream(stream_id, buf);
+}
+
+auto PackedStreamReader::advance_to_stream(size_t stream_id) -> void {
     if (stream_id >= m_stream_metadata.size()) {
         throw OperationFailed(ErrorCodeCorrupt, __FILENAME__, __LINE__);
     }
@@ -122,8 +141,15 @@ PackedStreamReader::read_stream(size_t stream_id, std::shared_ptr<char[]>& buf, 
             throw OperationFailed(ErrorCodeNotReady, __FILENAME__, __LINE__);
     }
     m_prev_stream_id = stream_id;
+}
+
+auto PackedStreamReader::decompress_stream(size_t stream_id, char* buf) -> void {
+    constexpr size_t cDecompressorFileReadBufferCapacity = 64 * 1024;  // 64 KiB
 
     auto& [file_offset, uncompressed_size] = m_stream_metadata[stream_id];
+    if (0 == uncompressed_size) {
+        return;
+    }
     size_t adjusted_file_offset = m_begin_offset + file_offset;
     if (auto error = m_packed_stream_reader->try_seek_from_begin(adjusted_file_offset);
         clp::ErrorCode::ErrorCode_Success != error)
@@ -145,18 +171,13 @@ PackedStreamReader::read_stream(size_t stream_id, std::shared_ptr<char[]>& buf, 
     clp::BoundedReader bounded_reader{m_packed_stream_reader.get(), end_pos};
 
     m_packed_stream_decompressor.open(bounded_reader, cDecompressorFileReadBufferCapacity);
-    if (buf_size < uncompressed_size) {
-        // make_shared is supposed to work here for c++20, but it seems like the compiler version
-        // we use doesn't support it, so we convert a unique_ptr to a shared_ptr instead.
-        buf = std::make_unique<char[]>(uncompressed_size);
-        buf_size = uncompressed_size;
-    }
-    if (auto error
-        = m_packed_stream_decompressor.try_read_exact_length(buf.get(), uncompressed_size);
+    if (auto error = m_packed_stream_decompressor.try_read_exact_length(buf, uncompressed_size);
         ErrorCodeSuccess != error)
     {
         throw OperationFailed(error, __FILENAME__, __LINE__);
     }
+    m_num_compressed_bytes_read += bounded_reader.get_pos() - adjusted_file_offset;
+    m_num_decompressed_bytes += uncompressed_size;
     m_packed_stream_decompressor.close_for_reuse();
 }
 }  // namespace clp_s

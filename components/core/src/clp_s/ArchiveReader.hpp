@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -158,12 +159,15 @@ public:
      * @param schema_id
      * @param should_extract_timestamp
      * @param should_marshal_records
+     * @param needed_node_ids The nodes whose columns the caller reads itself, or nullptr for all.
+     * Another column may not be loaded, unless the other parameters need it. Reading it throws.
      * @return the schema reader
      */
     SchemaReader& read_schema_table(
             int32_t schema_id,
             bool should_extract_timestamp,
-            bool should_marshal_records
+            bool should_marshal_records,
+            std::unordered_set<int32_t> const* needed_node_ids = nullptr
     );
 
     /**
@@ -253,6 +257,20 @@ public:
         return m_id_to_schema_metadata.at(schema_id).num_messages();
     }
 
+    /**
+     * @return The number of bytes read from the tables section so far.
+     */
+    [[nodiscard]] auto get_num_compressed_table_bytes_read() const -> size_t {
+        return m_stream_reader.get_num_compressed_bytes_read();
+    }
+
+    /**
+     * @return The number of bytes of the tables section decompressed so far.
+     */
+    [[nodiscard]] auto get_num_decompressed_table_bytes() const -> size_t {
+        return m_stream_reader.get_num_decompressed_bytes();
+    }
+
     void set_projection(std::shared_ptr<search::Projection> projection) {
         m_projection = projection;
     }
@@ -311,11 +329,31 @@ private:
      * - The schema metadata with `uncompressed_size` not yet computed.
      * on success, or an error code indicating the failure:
      * - std::errc::io_error if reading from the metadata stream fails.
-     * - std::errc::illegal_byte_sequence if the stream offset exceeds the stream size.
+     * - std::errc::illegal_byte_sequence if the stream offset exceeds the stream size, or the
+     * stream belongs to a single column.
      * - Forwards `ReaderUtils::try_uint64_to_size_t`'s return values on failure.
      */
     [[nodiscard]] auto read_single_schema_metadata()
             -> ystdlib::error_handling::Result<std::pair<int32_t, SchemaReader::SchemaMetadata>>;
+
+    /**
+     * Reads the metadata of the schema tables with a stream for each column.
+     * @return A void result on success, or an error code indicating the failure:
+     * - std::errc::io_error if reading from the metadata stream fails.
+     * - Forwards `ReaderUtils::try_uint64_to_size_t`'s return values on failure.
+     * @throws OperationFailed with ErrorCodeCorrupt if the metadata is invalid.
+     */
+    [[nodiscard]] auto read_split_schema_metadata() -> ystdlib::error_handling::Result<void>;
+
+    /**
+     * Reads the metadata of the schema tables that aren't stored with a stream for each column.
+     * @param num_schemas The number of these tables, which must not be 0.
+     * @return A void result on success, or an error code indicating the failure:
+     * - Forwards `read_single_schema_metadata`'s return values on failure.
+     * @throws OperationFailed with ErrorCodeCorrupt if the metadata is invalid.
+     */
+    [[nodiscard]] auto read_shared_schema_metadata(uint64_t num_schemas)
+            -> ystdlib::error_handling::Result<void>;
 
     /**
      * Initializes a schema reader passed by reference to become a reader for a given schema.
@@ -394,6 +432,20 @@ private:
     std::shared_ptr<char[]> read_stream(size_t stream_id, bool reuse_buffer);
 
     /**
+     * Loads a table into its initialized reader.
+     * @param reader
+     * @param schema_metadata
+     * @param reuse_buffer See `read_stream`.
+     * @param needed_node_ids The nodes whose columns must be loaded, or nullptr for all.
+     */
+    auto load_table(
+            SchemaReader& reader,
+            SchemaReader::SchemaMetadata const& schema_metadata,
+            bool reuse_buffer,
+            std::unordered_set<int32_t> const* needed_node_ids
+    ) -> void;
+
+    /**
      * Reads the parent rule shapes from the archive.
      * @return The parent rule shapes, or an error code indicating the failure:
      * - Forwards `clpp::ParentRuleShapesArray::decompress`'s return values on failure.
@@ -434,6 +486,7 @@ private:
     std::shared_ptr<char[]> m_stream_buffer{};
     size_t m_stream_buffer_size{0ULL};
     size_t m_cur_stream_id{0ULL};
+    size_t m_num_column_streams{0};
     int32_t m_log_event_idx_column_id{-1};
 
     std::optional<Clpp> m_clpp;

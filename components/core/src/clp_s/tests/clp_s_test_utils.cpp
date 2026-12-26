@@ -1,6 +1,7 @@
 #include "clp_s_test_utils.hpp"
 
 #include <cstddef>
+#include <cstdlib>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -22,7 +23,9 @@ auto compress_archive(
         bool single_file_archive,
         bool structurize_arrays,
         std::optional<std::filesystem::path> parsing_spec_path,
-        std::optional<std::size_t> target_encoded_size
+        std::optional<std::size_t> target_encoded_size,
+        std::optional<std::size_t> column_stream_min_table_size,
+        bool record_log_order
 ) -> std::vector<clp_s::ArchiveStats> {
     constexpr auto cDefaultMaxDocumentSize{512ULL * 1024 * 1024};  // 512 MiB
     constexpr auto cDefaultMinTableSize{1ULL * 1024 * 1024};  // 1 MiB
@@ -41,6 +44,10 @@ auto compress_archive(
     parser_option.target_encoded_size = target_encoded_size.value_or(cDefaultTestTargetEncodedSize);
     parser_option.max_document_size = cDefaultMaxDocumentSize;
     parser_option.min_table_size = cDefaultMinTableSize;
+    parser_option.record_log_order = record_log_order;
+    parser_option.column_stream_min_table_size
+            = column_stream_min_table_size.has_value() ? column_stream_min_table_size
+                                                       : get_default_column_stream_min_table_size();
     parser_option.compression_level = cDefaultCompressionLevel;
     parser_option.print_archive_stats = cDefaultPrintArchiveStats;
     parser_option.retain_float_format = retain_float_format;
@@ -64,6 +71,15 @@ auto compress_archive(
 
     REQUIRE((false == std::filesystem::is_empty(archive_directory)));
     return archive_stats;
+}
+
+auto get_default_column_stream_min_table_size() -> std::optional<std::size_t> {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): the tests don't change the environment.
+    auto const* const value{std::getenv("CLP_S_TEST_COLUMN_STREAM_MIN_TABLE_SIZE")};
+    if (nullptr == value) {
+        return std::nullopt;
+    }
+    return std::stoull(value);
 }
 
 auto get_heuristic_parsing_spec_path() -> std::filesystem::path {

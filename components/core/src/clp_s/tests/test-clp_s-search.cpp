@@ -390,7 +390,13 @@ auto check_decomposed_leaf_bindings(std::string const& query) -> void {
         archive_reader->open_packed_streams();
         auto const schema_tree{archive_reader->get_schema_tree()};
         auto const& schemas{*archive_reader->get_schema_map()};
-        for (auto const& [schema_id, schema_expr] : match_pass->release_schema_expressions()) {
+        auto const schema_expressions{match_pass->release_schema_expressions()};
+        for (auto const schema_id : archive_reader->get_schema_ids()) {
+            auto const schema_expression_it{schema_expressions.find(schema_id)};
+            if (schema_expressions.end() == schema_expression_it) {
+                continue;
+            }
+            auto const& schema_expr{schema_expression_it->second};
             CAPTURE(schema_id);
             std::set<clp_s::mpt_node_id_t> schema_node_ids;
             schemas.at(schema_id).get_view().for_each_node_id(

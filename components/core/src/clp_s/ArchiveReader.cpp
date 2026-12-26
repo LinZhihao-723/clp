@@ -3,10 +3,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string_view>
 #include <system_error>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -29,6 +31,7 @@
 #include <clp_s/ReaderUtils.hpp>
 #include <clp_s/Schema.hpp>
 #include <clp_s/SchemaTree.hpp>
+#include <clp_s/SingleFileArchiveDefs.hpp>
 #include <clp_s/TraceableException.hpp>
 #include <clpp/Defs.hpp>
 #include <clpp/ErrorCode.hpp>
@@ -155,7 +158,9 @@ auto ArchiveReader::read_single_schema_metadata()
             YSTDLIB_ERROR_HANDLING_TRYX(ReaderUtils::try_uint64_to_size_t(stream_offset_u64))
     };
 
-    if (stream_offset > m_stream_reader.get_uncompressed_stream_size(stream_id)) {
+    if (stream_id < m_num_column_streams
+        || stream_offset > m_stream_reader.get_uncompressed_stream_size(stream_id))
+    {
         return std::errc::illegal_byte_sequence;
     }
 
@@ -199,8 +204,11 @@ auto ArchiveReader::read_metadata() -> ystdlib::error_handling::Result<void> {
         throw OperationFailed(error, __FILENAME__, __LINE__);
     }
 
-    if (0 != num_separate_column_schemas) {
-        throw OperationFailed(ErrorCodeUnsupported, __FILENAME__, __LINE__);
+    if (0 != num_separate_column_schemas && get_header().version < cColumnStreamsFormat) {
+        throw OperationFailed(ErrorCodeCorrupt, __FILENAME__, __LINE__);
+    }
+    for (uint64_t i{0}; i < num_separate_column_schemas; ++i) {
+        YSTDLIB_ERROR_HANDLING_TRYV(read_split_schema_metadata());
     }
 
     uint64_t num_schemas{0};
@@ -209,10 +217,72 @@ auto ArchiveReader::read_metadata() -> ystdlib::error_handling::Result<void> {
     {
         throw OperationFailed(error, __FILENAME__, __LINE__);
     }
-    if (0 == num_schemas) {
+    if (0 == num_schemas && 0 == num_separate_column_schemas) {
         throw OperationFailed(ErrorCodeUnsupported, __FILENAME__, __LINE__);
     }
+    if (0 == num_schemas) {
+        if (m_num_column_streams != m_stream_reader.get_num_streams()) {
+            throw OperationFailed(ErrorCodeCorrupt, __FILENAME__, __LINE__);
+        }
+    } else {
+        YSTDLIB_ERROR_HANDLING_TRYV(read_shared_schema_metadata(num_schemas));
+    }
+    m_table_metadata_decompressor.close();
 
+    m_archive_reader_adaptor->checkin_reader_for_section(constants::cArchiveTableMetadataFile);
+    m_has_read_metadata = true;
+
+    return ystdlib::error_handling::success();
+}
+
+auto ArchiveReader::read_split_schema_metadata() -> ystdlib::error_handling::Result<void> {
+    int32_t schema_id{0};
+    uint64_t num_messages{0};
+    uint64_t first_stream_id_u64{0};
+    uint64_t num_columns_u64{0};
+
+    if (ErrorCodeSuccess != m_table_metadata_decompressor.try_read_numeric_value(schema_id)
+        || ErrorCodeSuccess != m_table_metadata_decompressor.try_read_numeric_value(num_messages)
+        || ErrorCodeSuccess
+                   != m_table_metadata_decompressor.try_read_numeric_value(first_stream_id_u64)
+        || ErrorCodeSuccess
+                   != m_table_metadata_decompressor.try_read_numeric_value(num_columns_u64))
+    {
+        return std::errc::io_error;
+    }
+    auto const first_stream_id{
+            YSTDLIB_ERROR_HANDLING_TRYX(ReaderUtils::try_uint64_to_size_t(first_stream_id_u64))
+    };
+    auto const num_columns{
+            YSTDLIB_ERROR_HANDLING_TRYX(ReaderUtils::try_uint64_to_size_t(num_columns_u64))
+    };
+
+    if (first_stream_id != m_num_column_streams || 0 == num_columns
+        || num_columns > m_stream_reader.get_num_streams() - m_num_column_streams)
+    {
+        throw OperationFailed(ErrorCodeCorrupt, __FILENAME__, __LINE__);
+    }
+    if (false
+        == m_id_to_schema_metadata
+                   .emplace(
+                           schema_id,
+                           SchemaReader::SchemaMetadata::create_split(
+                                   first_stream_id,
+                                   num_columns,
+                                   num_messages
+                           )
+                   )
+                   .second)
+    {
+        throw OperationFailed(ErrorCodeCorrupt, __FILENAME__, __LINE__);
+    }
+    m_schema_ids.push_back(schema_id);
+    m_num_column_streams += num_columns;
+    return ystdlib::error_handling::success();
+}
+
+auto ArchiveReader::read_shared_schema_metadata(uint64_t num_schemas)
+        -> ystdlib::error_handling::Result<void> {
     auto [prev_schema_id,
           prev_metadata]{YSTDLIB_ERROR_HANDLING_TRYX(read_single_schema_metadata())};
     m_schema_ids.push_back(prev_schema_id);
@@ -244,11 +314,9 @@ auto ArchiveReader::read_metadata() -> ystdlib::error_handling::Result<void> {
             - prev_metadata.stream_offset()
     );
     m_id_to_schema_metadata[prev_schema_id] = prev_metadata;
-    m_table_metadata_decompressor.close();
-
-    m_archive_reader_adaptor->checkin_reader_for_section(constants::cArchiveTableMetadataFile);
-    m_has_read_metadata = true;
-
+    if (m_id_to_schema_metadata.size() != m_schema_ids.size()) {
+        throw OperationFailed(ErrorCodeCorrupt, __FILENAME__, __LINE__);
+    }
     return ystdlib::error_handling::success();
 }
 
@@ -337,7 +405,8 @@ auto ArchiveReader::open_packed_streams() -> void {
 SchemaReader& ArchiveReader::read_schema_table(
         int32_t schema_id,
         bool should_extract_timestamp,
-        bool should_marshal_records
+        bool should_marshal_records,
+        std::unordered_set<int32_t> const* needed_node_ids
 ) {
     if (m_id_to_schema_metadata.count(schema_id) == 0) {
         throw OperationFailed(ErrorCodeFileNotFound, __FILENAME__, __LINE__);
@@ -351,13 +420,78 @@ SchemaReader& ArchiveReader::read_schema_table(
     );
 
     auto const& schema_metadata = m_id_to_schema_metadata[schema_id];
-    auto stream_buffer = read_stream(schema_metadata.stream_id(), true);
-    m_schema_reader.load(
-            stream_buffer,
-            schema_metadata.stream_offset(),
-            schema_metadata.uncompressed_size()
-    );
+    if (nullptr == needed_node_ids || should_marshal_records) {
+        load_table(m_schema_reader, schema_metadata, true, nullptr);
+        return m_schema_reader;
+    }
+
+    auto node_ids{*needed_node_ids};
+    if (should_extract_timestamp) {
+        node_ids.emplace(m_log_event_idx_column_id);
+        if (auto const node_id{m_schema_reader.get_timestamp_column_id()}; node_id.has_value()) {
+            node_ids.emplace(node_id.value());
+        }
+    }
+    load_table(m_schema_reader, schema_metadata, true, &node_ids);
     return m_schema_reader;
+}
+
+auto ArchiveReader::load_table(
+        SchemaReader& reader,
+        SchemaReader::SchemaMetadata const& schema_metadata,
+        bool reuse_buffer,
+        std::unordered_set<int32_t> const* needed_node_ids
+) -> void {
+    if (0 == schema_metadata.num_column_streams()) {
+        reader.load(
+                read_stream(schema_metadata.stream_id(), reuse_buffer),
+                schema_metadata.stream_offset(),
+                schema_metadata.uncompressed_size()
+        );
+        return;
+    }
+
+    constexpr size_t cColumnAlignment{64};
+    constexpr size_t cMaxBufferSize{std::numeric_limits<size_t>::max() / 2 + 1};
+    if (schema_metadata.num_column_streams() != reader.get_column_size()) {
+        throw OperationFailed(ErrorCodeCorrupt, __FILENAME__, __LINE__);
+    }
+    std::vector<std::optional<SchemaReader::ColumnSpan>> column_spans(reader.get_column_size());
+    size_t buffer_size{0};
+    for (size_t column_idx{0}; column_idx < column_spans.size(); ++column_idx) {
+        if (nullptr != needed_node_ids
+            && false == needed_node_ids->contains(reader.get_column_id(column_idx)))
+        {
+            continue;
+        }
+        auto const size{m_stream_reader.get_uncompressed_stream_size(
+                schema_metadata.stream_id() + column_idx
+        )};
+        if (size > cMaxBufferSize - buffer_size) {
+            throw OperationFailed(ErrorCodeCorrupt, __FILENAME__, __LINE__);
+        }
+        column_spans.at(column_idx).emplace(buffer_size, size);
+        buffer_size += (size + cColumnAlignment - 1) / cColumnAlignment * cColumnAlignment;
+    }
+
+    if (false == reuse_buffer) {
+        m_stream_buffer.reset();
+        m_stream_buffer_size = 0;
+    }
+    if (m_stream_buffer_size < buffer_size) {
+        m_stream_buffer = std::make_unique<char[]>(buffer_size);
+        m_stream_buffer_size = buffer_size;
+    }
+    for (size_t column_idx{0}; column_idx < column_spans.size(); ++column_idx) {
+        auto const& column_span{column_spans.at(column_idx)};
+        if (false == column_span.has_value()) {
+            continue;
+        }
+        auto const stream_id{schema_metadata.stream_id() + column_idx};
+        m_stream_reader.read_stream_into(stream_id, m_stream_buffer.get() + column_span->offset);
+        m_cur_stream_id = stream_id;
+    }
+    reader.load_columns(m_stream_buffer, column_spans);
 }
 
 std::vector<std::shared_ptr<SchemaReader>> ArchiveReader::read_all_tables() {
@@ -366,13 +500,7 @@ std::vector<std::shared_ptr<SchemaReader>> ArchiveReader::read_all_tables() {
     for (auto schema_id : m_schema_ids) {
         auto schema_reader = std::make_shared<SchemaReader>();
         initialize_schema_reader(*schema_reader, schema_id, true, true);
-        auto const& schema_metadata = m_id_to_schema_metadata[schema_id];
-        auto stream_buffer = read_stream(schema_metadata.stream_id(), false);
-        schema_reader->load(
-                stream_buffer,
-                schema_metadata.stream_offset(),
-                schema_metadata.uncompressed_size()
-        );
+        load_table(*schema_reader, m_id_to_schema_metadata[schema_id], false, nullptr);
         readers.push_back(std::move(schema_reader));
     }
     return readers;

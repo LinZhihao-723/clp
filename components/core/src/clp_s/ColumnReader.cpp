@@ -16,11 +16,31 @@
 #include <clp_s/BufferViewReader.hpp>
 #include <clp_s/ColumnWriter.hpp>
 #include <clp_s/Defs.hpp>
+#include <clp_s/ErrorCode.hpp>
 #include <clp_s/FloatFormatEncoding.hpp>
 #include <clp_s/SchemaTree.hpp>
 #include <clp_s/Utils.hpp>
 
 namespace clp_s {
+auto UnloadedColumnReader::load(
+        [[maybe_unused]] BufferViewReader& reader,
+        [[maybe_unused]] uint64_t num_messages
+) -> void {
+    throw OperationFailed(ErrorCodeNotInit, __FILENAME__, __LINE__);
+}
+
+auto UnloadedColumnReader::extract_value([[maybe_unused]] uint64_t cur_message)
+        -> std::variant<int64_t, double, std::string, uint8_t> {
+    throw OperationFailed(ErrorCodeNotInit, __FILENAME__, __LINE__);
+}
+
+auto UnloadedColumnReader::extract_string_value_into_buffer(
+        [[maybe_unused]] uint64_t cur_message,
+        [[maybe_unused]] std::string& buffer
+) -> void {
+    throw OperationFailed(ErrorCodeNotInit, __FILENAME__, __LINE__);
+}
+
 auto Int64ColumnReader::load(BufferViewReader& reader, uint64_t num_messages) -> void {
     m_values = reader.read_unaligned_span_u64<int64_t>(num_messages);
 }

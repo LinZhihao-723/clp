@@ -217,12 +217,12 @@ auto QueryRunner::schema_init(int32_t schema_id) -> EvaluatedValue {
     m_expr_var_match_map.clear();
     m_wildcard_to_searched_basic_columns.clear();
     m_wildcard_string_storage.clear();
-    m_wildcard_type_mask = 0;
     m_expr = m_schema_expressions.at(schema_id);
     m_schema = schema_id;
     populate_searched_wildcard_columns(m_expr);
 
     m_expression_value = constant_propagate(m_expr);
+    m_wildcard_type_mask = get_wildcard_type_mask(*m_expr);
     return m_expression_value;
 }
 
@@ -235,12 +235,50 @@ void QueryRunner::clear_readers() {
     m_positional_readers = {};
 }
 
+auto QueryRunner::is_searched_column(int32_t column_id) const -> bool {
+    return (0
+            != (m_wildcard_type_mask
+                & SchemaNode::node_to_literal_type(m_schema_tree->get_node(column_id).get_type())))
+           || m_match->schema_searches_against_column(m_schema, column_id);
+}
+
+auto QueryRunner::get_needed_node_ids() const -> std::unordered_set<int32_t> {
+    std::unordered_set<int32_t> node_ids;
+    if (EvaluatedValue::Unknown != m_expression_value) {
+        return node_ids;
+    }
+
+    m_schemas->at(m_schema).get_view().for_each_node_id([&](mpt_node_id_t node_id) -> void {
+        if (is_searched_column(node_id)) {
+            node_ids.emplace(node_id);
+        }
+    });
+
+    std::vector<Expression*> pending_exprs{m_expr.get()};
+    while (false == pending_exprs.empty()) {
+        auto* const expr{pending_exprs.back()};
+        pending_exprs.pop_back();
+        if (expr->has_only_expression_operands()) {
+            for (auto const& op : expr->get_op_list()) {
+                pending_exprs.emplace_back(static_cast<Expression*>(op.get()));
+            }
+            continue;
+        }
+        if (auto* const filter{dynamic_cast<FilterExpr*>(expr)}; nullptr != filter) {
+            auto const& column{*filter->get_column()};
+            if (column.get_leaf_position().has_value() && column.is_bound()) {
+                node_ids.emplace(column.get_bound_node_id());
+            }
+        }
+    }
+    return node_ids;
+}
+
 void QueryRunner::initialize_reader(int32_t column_id, BaseColumnReader* column_reader) {
-    if ((0
-         != (m_wildcard_type_mask
-             & SchemaNode::node_to_literal_type(m_schema_tree->get_node(column_id).get_type())))
-        || m_match->schema_searches_against_column(m_schema, column_id))
-    {
+    if (is_searched_column(column_id)) {
+        if (nullptr != dynamic_cast<UnloadedColumnReader*>(column_reader)) {
+            throw ReaderUtils::OperationFailed(ErrorCodeNotInit, __FILENAME__, __LINE__);
+        }
         if (auto* const clp_reader = dynamic_cast<ClpStringColumnReader*>(column_reader);
             nullptr != clp_reader && NodeType::ClpString == clp_reader->get_type())
         {
@@ -296,6 +334,9 @@ auto QueryRunner::populate_positional_readers(
     auto* const reader{find_positional_reader(*filter->get_column(), column_readers)};
     if (nullptr == reader) {
         return;
+    }
+    if (nullptr != dynamic_cast<UnloadedColumnReader*>(reader)) {
+        throw ReaderUtils::OperationFailed(ErrorCodeNotInit, __FILENAME__, __LINE__);
     }
     if (auto* const var_reader{dynamic_cast<VariableStringColumnReader*>(reader)};
         nullptr != var_reader)
@@ -1248,8 +1289,21 @@ void QueryRunner::populate_searched_wildcard_columns(std::shared_ptr<Expression>
             }
         });
         col->set_matching_types(matching_types);
-        m_wildcard_type_mask |= matching_types;
     }
+}
+
+auto QueryRunner::get_wildcard_type_mask(Expression& expr) -> literal_type_bitmask_t {
+    literal_type_bitmask_t mask{0};
+    if (expr.has_only_expression_operands()) {
+        for (auto const& op : expr.get_op_list()) {
+            mask |= get_wildcard_type_mask(static_cast<Expression&>(*op));
+        }
+    } else if (auto const* const filter{dynamic_cast<FilterExpr*>(&expr)};
+               nullptr != filter && filter->get_column()->is_pure_wildcard())
+    {
+        mask = filter->get_column()->get_matching_types();
+    }
+    return mask;
 }
 
 EvaluatedValue QueryRunner::constant_propagate(std::shared_ptr<Expression> const& expr) {

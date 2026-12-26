@@ -89,6 +89,13 @@ public:
     auto schema_init(int32_t schema_id) -> EvaluatedValue;
 
     /**
+     * Note: This method must be called after schema_init.
+     *
+     * @return The nodes whose columns the filter reads in the current schema.
+     */
+    [[nodiscard]] auto get_needed_node_ids() const -> std::unordered_set<int32_t>;
+
+    /**
      * Selects a filtering implementation, and prepares a filter on a given ERT.
      *
      * Note: This method must be called after schema_init.
@@ -112,10 +119,17 @@ protected:
      *
      * @param column_id
      * @param column_reader
+     * @throws ReaderUtils::OperationFailed if the filter needs the column but it wasn't loaded.
      */
     void initialize_reader(int32_t column_id, BaseColumnReader* column_reader);
 
 private:
+    /**
+     * @param column_id
+     * @return Whether the filter searches the column in the current schema by its node.
+     */
+    [[nodiscard]] auto is_searched_column(int32_t column_id) const -> bool;
+
     /**
      * The outcome of scanning the elements of an unstructured array for a filter. A filter is only
      * defined on an array containing an element it can be evaluated against (one of a type
@@ -674,6 +688,14 @@ private:
      * @param expr
      */
     void populate_searched_wildcard_columns(std::shared_ptr<ast::Expression> const& expr);
+
+    /**
+     * @param expr
+     * @return The types that the pure wildcard columns of the expression match in the current
+     * schema.
+     */
+    [[nodiscard]] static auto get_wildcard_type_mask(ast::Expression& expr)
+            -> ast::literal_type_bitmask_t;
 
     /**
      * Gets the cached decompressed unstructured array for the current message stored in the column

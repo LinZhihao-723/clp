@@ -25,6 +25,9 @@ constexpr size_t cDefaultTestTargetEncodedSize{8ULL * 1024 * 1024 * 1024};  // 8
  * @param parsing_spec_path Path to a parsing specification file. When set, the archive is
  * compressed with the clpp flavour.
  * @param target_encoded_size The archive split threshold, or the default threshold if empty.
+ * @param column_stream_min_table_size The size from which tables get a stream for each column, or
+ * the value of `get_default_column_stream_min_table_size` if empty.
+ * @param record_log_order
  * @return Statistics for every compressed archive.
  */
 [[nodiscard]] auto compress_archive(
@@ -35,8 +38,16 @@ constexpr size_t cDefaultTestTargetEncodedSize{8ULL * 1024 * 1024 * 1024};  // 8
         bool single_file_archive,
         bool structurize_arrays,
         std::optional<std::filesystem::path> parsing_spec_path = std::nullopt,
-        std::optional<std::size_t> target_encoded_size = std::nullopt
+        std::optional<std::size_t> target_encoded_size = std::nullopt,
+        std::optional<std::size_t> column_stream_min_table_size = std::nullopt,
+        bool record_log_order = true
 ) -> std::vector<clp_s::ArchiveStats>;
+
+/**
+ * @return The value of the environment variable `CLP_S_TEST_COLUMN_STREAM_MIN_TABLE_SIZE`, which
+ * runs the tests with another archive format, or std::nullopt if it isn't set.
+ */
+[[nodiscard]] auto get_default_column_stream_min_table_size() -> std::optional<std::size_t>;
 
 [[nodiscard]] auto get_heuristic_parsing_spec_path() -> std::filesystem::path;
 #endif  // CLP_S_TEST_UTILS_HPP

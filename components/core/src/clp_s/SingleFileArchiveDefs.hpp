@@ -59,6 +59,9 @@ constexpr ArchiveVersion cArchiveVersion{
         make_archive_version(cArchiveMajorVersion, cArchiveMinorVersion, cArchivePatchVersion)
 };
 
+// The version of archives that contain tables with a compression stream for each column.
+constexpr ArchiveVersion cColumnStreamsFormat{make_archive_version(0, 8, 0)};
+
 // Format version markers for backwards compatibility.
 constexpr ArchiveVersion cDeprecatedDateStringFormat{make_archive_version(0, 5, 0)};
 constexpr ArchiveVersion cMptNodeCount{make_archive_version(0, 6, 0)};

@@ -79,6 +79,13 @@ public:
      */
     void open(FileWriter& file_writer, int compression_level = cDefaultCompressionLevel);
 
+    /**
+     * @return The number of uncompressed bytes written since the compressor was opened.
+     */
+    [[nodiscard]] auto get_uncompressed_stream_pos() const -> size_t {
+        return m_uncompressed_stream_pos;
+    }
+
 private:
     // Variables
     FileWriter* m_compressed_stream_file_writer{};

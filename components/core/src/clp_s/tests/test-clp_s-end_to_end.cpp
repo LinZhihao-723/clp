@@ -264,12 +264,21 @@ auto validate_archive_header(clp_s::ClpFlavour expected_flavour) -> void {
         };
         REQUIRE(expected_flavour == archive_reader.flavour());
         auto const& archive_header{archive_reader.get_header()};
-        REQUIRE(clp_s::cArchiveVersion == archive_header.version);
-        auto const [major_version, minor_version, patch_version]
-                = clp_s::decompose_archive_version(archive_header.version);
-        REQUIRE(clp_s::cArchiveMajorVersion == major_version);
-        REQUIRE(clp_s::cArchiveMinorVersion == minor_version);
-        REQUIRE(clp_s::cArchivePatchVersion == patch_version);
+        if (0 == get_default_column_stream_min_table_size()) {
+            REQUIRE(clp_s::cColumnStreamsFormat == archive_header.version);
+        } else if (get_default_column_stream_min_table_size().has_value()) {
+            REQUIRE(
+                    (clp_s::cArchiveVersion == archive_header.version
+                     || clp_s::cColumnStreamsFormat == archive_header.version)
+            );
+        } else {
+            REQUIRE(clp_s::cArchiveVersion == archive_header.version);
+            auto const [major_version, minor_version, patch_version]
+                    = clp_s::decompose_archive_version(archive_header.version);
+            REQUIRE(clp_s::cArchiveMajorVersion == major_version);
+            REQUIRE(clp_s::cArchiveMinorVersion == minor_version);
+            REQUIRE(clp_s::cArchivePatchVersion == patch_version);
+        }
         REQUIRE(archive_header.compressed_size > 0);
         REQUIRE(archive_header.uncompressed_size > 0);
         REQUIRE(0 == archive_header.padding);

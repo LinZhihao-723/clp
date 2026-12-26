@@ -18,6 +18,7 @@
 
 #include <clp_s/archive_constants.hpp>
 #include <clp_s/BufferViewReader.hpp>
+#include <clp_s/ColumnReader.hpp>
 #include <clp_s/Defs.hpp>
 #include <clp_s/ErrorCode.hpp>
 #include <clp_s/Schema.hpp>
@@ -113,6 +114,46 @@ SchemaReader::load(std::shared_ptr<char[]> stream_buffer, size_t offset, size_t 
     }
     if (buffer_reader.get_remaining_size() > 0) {
         throw OperationFailed(ErrorCodeCorrupt, __FILENAME__, __LINE__);
+    }
+}
+
+auto SchemaReader::load_columns(
+        std::shared_ptr<char[]> stream_buffer,
+        std::vector<std::optional<ColumnSpan>> const& column_spans
+) -> void {
+    if (column_spans.size() != m_columns.size()) {
+        throw OperationFailed(ErrorCodeCorrupt, __FILENAME__, __LINE__);
+    }
+    m_stream_buffer = std::move(stream_buffer);
+    for (size_t column_idx{0}; column_idx < m_columns.size(); ++column_idx) {
+        auto*& column{m_columns.at(column_idx)};
+        auto const& span{column_spans.at(column_idx)};
+        if (span.has_value()) {
+            BufferViewReader buffer_reader{m_stream_buffer.get() + span->offset, span->size};
+            column->load(buffer_reader, m_num_messages);
+            if (buffer_reader.get_remaining_size() > 0) {
+                throw OperationFailed(ErrorCodeCorrupt, __FILENAME__, __LINE__);
+            }
+            continue;
+        }
+
+        auto unloaded_column{std::make_unique<UnloadedColumnReader>(column->get_id())};
+        if (auto const it{m_column_map.find(column->get_id())};
+            m_column_map.end() != it && column == it->second)
+        {
+            m_column_map.erase(it);
+        }
+        if (m_timestamp_column == column) {
+            m_timestamp_column = nullptr;
+            m_get_timestamp = []() -> epochtime_t {
+                throw OperationFailed(ErrorCodeNotInit, __FILENAME__, __LINE__);
+            };
+        }
+        if (m_log_event_idx_column == column) {
+            m_log_event_idx_column = unloaded_column.get();
+        }
+        delete column;
+        column = unloaded_column.release();
     }
 }
 

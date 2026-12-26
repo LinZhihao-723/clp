@@ -1,6 +1,8 @@
 #include "Output.hpp"
 
+#include <cstdint>
 #include <memory>
+#include <unordered_set>
 #include <vector>
 
 #include <spdlog/spdlog.h>
@@ -86,10 +88,15 @@ bool Output::filter() {
         m_result_metrics.num_messages_evaluated
                 += m_archive_reader->get_num_messages_for_schema(schema_id);
 
+        std::unordered_set<int32_t> needed_node_ids;
+        if (false == m_should_marshal_records) {
+            needed_node_ids = m_query_runner.get_needed_node_ids();
+        }
         auto& reader = m_archive_reader->read_schema_table(
                 schema_id,
                 m_output_handler->should_output_metadata(),
-                m_should_marshal_records
+                m_should_marshal_records,
+                &needed_node_ids
         );
         auto& filter = m_query_runner.prepare_filter(reader);
         if (nullptr != dynamic_cast<ColumnScan*>(&filter)) {

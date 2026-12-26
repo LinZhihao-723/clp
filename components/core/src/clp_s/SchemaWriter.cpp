@@ -1,5 +1,6 @@
 #include "SchemaWriter.hpp"
 
+#include <cstddef>
 #include <utility>
 
 namespace clp_s {
@@ -30,5 +31,9 @@ void SchemaWriter::store(ZstdCompressor& compressor) {
     for (auto& writer : m_columns) {
         writer->store(compressor);
     }
+}
+
+auto SchemaWriter::store_column(size_t column_idx, ZstdCompressor& compressor) -> void {
+    m_columns.at(column_idx)->store(compressor);
 }
 }  // namespace clp_s
