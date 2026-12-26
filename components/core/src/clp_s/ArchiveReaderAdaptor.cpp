@@ -311,6 +311,19 @@ auto ArchiveReaderAdaptor::checkout_reader_for_section(std::string_view section)
     {
         return std::make_unique<clp::BufferReader>(it->second.data(), it->second.size());
     }
+    if (auto const it{m_skipped_sections.find(std::string{section})}; m_skipped_sections.end() != it)
+    {
+        size_t curr_pos{};
+        if (auto const rc{m_reader->try_get_pos(curr_pos)};
+            clp::ErrorCode::ErrorCode_Success != rc)
+        {
+            throw OperationFailed(ErrorCodeFailure, __FILENAME__, __LINE__);
+        }
+        auto const& buffer{buffer_section(it->first, it->second.first, it->second.second)};
+        seek_to(curr_pos);
+        m_skipped_sections.erase(it);
+        return std::make_unique<clp::BufferReader>(buffer.data(), buffer.size());
+    }
     return checkout_reader_for_sfa_section(section);
 }
 
@@ -360,14 +373,11 @@ auto ArchiveReaderAdaptor::checkout_reader_for_sfa_section(std::string_view sect
             }
             continue;
         }
-        seek_to(skipped_begin_offset);
-        ystdlib::containers::Array<char> buffer(skipped_end_offset - skipped_begin_offset);
-        if (auto const rc{m_reader->try_read_exact_length(buffer.data(), buffer.size())};
-            clp::ErrorCode::ErrorCode_Success != rc)
-        {
-            throw OperationFailed(ErrorCodeFailure, __FILENAME__, __LINE__);
+        if (is_local_file()) {
+            m_skipped_sections.try_emplace(skipped_it->n, skipped_begin_offset, skipped_end_offset);
+            continue;
         }
-        m_buffered_sections.emplace(skipped_it->n, std::move(buffer));
+        buffer_section(skipped_it->n, skipped_begin_offset, skipped_end_offset);
     }
 
     seek_to(begin_offset);
@@ -376,6 +386,21 @@ auto ArchiveReaderAdaptor::checkout_reader_for_sfa_section(std::string_view sect
     };
     m_current_reader_holder.emplace(section);
     return reader;
+}
+
+auto ArchiveReaderAdaptor::buffer_section(
+        std::string const& section,
+        size_t begin_offset,
+        size_t end_offset
+) -> ystdlib::containers::Array<char> const& {
+    seek_to(begin_offset);
+    ystdlib::containers::Array<char> buffer(end_offset - begin_offset);
+    if (auto const rc{m_reader->try_read_exact_length(buffer.data(), buffer.size())};
+        clp::ErrorCode::ErrorCode_Success != rc)
+    {
+        throw OperationFailed(ErrorCodeFailure, __FILENAME__, __LINE__);
+    }
+    return m_buffered_sections.emplace(section, std::move(buffer)).first->second;
 }
 
 auto ArchiveReaderAdaptor::get_sfa_section_bounds(

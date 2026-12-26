@@ -20,6 +20,7 @@
 
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <fmt/format.h>
 
 #include <clp_s/archive_constants.hpp>
@@ -351,6 +352,90 @@ TEST_CASE("clp_velox-errors-truncated_archive", "[clp_velox][errors]") {
         REQUIRE((CLP_VELOX_ARCHIVE_READ == outcome.status));
         REQUIRE_FALSE(outcome.message.empty());
     }
+}
+
+TEST_CASE("clp_velox-errors-damaged_dictionaries", "[clp_velox][errors]") {
+    std::vector<std::string> events;
+    for (int64_t i{0}; i < 1000; ++i) {
+        events.emplace_back(
+                fmt::format(
+                        R"({{"x":{},"y":{}.5,"d":1.{:020}1,"s":"id{} of {}","v":"v{}","a":["w{}",{}]}})",
+                        i,
+                        i % 7,
+                        i,
+                        i % 97,
+                        i % 13,
+                        i % 31,
+                        i % 5,
+                        i
+                )
+        );
+    }
+    auto const single_file{GENERATE(false, true)};
+    auto const min_table_size{GENERATE(size_t{0}, std::numeric_limits<size_t>::max())};
+    CAPTURE(single_file, min_table_size);
+    TestArchive::Options options{
+            .retain_float_format = true,
+            .single_file = false,
+            .column_stream_min_table_size = min_table_size
+    };
+    TestArchive const directory_archive{events, options};
+    options.single_file = single_file;
+    TestArchive const archive{events, options};
+    REQUIRE((std::vector{NodeType::DictionaryFloat} == archive.get_node_types("d")));
+
+    std::vector<std::pair<std::string, Outcome>> expected;
+    auto query{create_query(archive.get_path(), "x", ColumnType::Int64)};
+    for (auto const filter_rows_in_clp_s : {false, true}) {
+        query.filter_rows_in_clp_s = filter_rows_in_clp_s;
+        for (auto const* const kql : {"*", "x > 10", "y > 3.0 AND x < 500", "NOT x: 7"}) {
+            query.kql = kql;
+            expected.emplace_back(kql, run(query));
+            REQUIRE((CLP_VELOX_OK == expected.back().second.status));
+            REQUIRE((0 < expected.back().second.stats.num_rows_matched));
+        }
+    }
+    query.filter_rows_in_clp_s = true;
+    std::vector<std::string> const string_queries{"v: v1", "s: \"id1*\"", "a: w1"};
+    for (auto const& kql : string_queries) {
+        query.kql = kql;
+        REQUIRE((CLP_VELOX_OK == run(query).status));
+    }
+    auto float_query{create_query(archive.get_path(), "d", ColumnType::Float64)};
+    REQUIRE((CLP_VELOX_OK == run(float_query).status));
+
+    for (auto const* const section :
+         {clp_s::constants::cArchiveVarDictFile,
+          clp_s::constants::cArchiveLogDictFile,
+          clp_s::constants::cArchiveArrayDictFile})
+    {
+        auto const dictionary{read_file(directory_archive.get_path() + section)};
+        auto const path{single_file ? archive.get_path() : archive.get_path() + section};
+        auto content{read_file(path)};
+        auto const begin_pos{content.find(dictionary)};
+        REQUIRE((std::string::npos != begin_pos));
+        // The number of entries stays as it is.
+        std::string const damage(dictionary.size() - sizeof(uint64_t), '\xff');
+        content.replace(begin_pos + sizeof(uint64_t), damage.size(), damage);
+        write_file(path, content);
+    }
+
+    for (size_t i{0}; i < expected.size(); ++i) {
+        query.filter_rows_in_clp_s = i >= expected.size() / 2;
+        query.kql = expected.at(i).first;
+        CAPTURE(query.kql, query.filter_rows_in_clp_s);
+        auto const outcome{run(query)};
+        CAPTURE(outcome.message);
+        REQUIRE((CLP_VELOX_OK == outcome.status));
+        REQUIRE((expected.at(i).second.values == outcome.values));
+    }
+    query.filter_rows_in_clp_s = true;
+    for (auto const& kql : string_queries) {
+        CAPTURE(kql);
+        query.kql = kql;
+        REQUIRE((CLP_VELOX_ARCHIVE_READ == run(query).status));
+    }
+    REQUIRE((CLP_VELOX_ARCHIVE_READ == run(float_query).status));
 }
 
 TEST_CASE("clp_velox-errors-damaged_length", "[clp_velox][errors]") {

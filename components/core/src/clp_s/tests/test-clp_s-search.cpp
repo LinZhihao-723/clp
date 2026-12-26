@@ -1886,7 +1886,7 @@ TEST_CASE("clp-s-search-epoch-timestamp", "[clp-s][search]") {
 }
 
 // Dictionaries needed only by column readers are loaded after the tables section is opened. In a
-// single-file archive this exercises the adaptor's buffering of skipped dictionary sections.
+// single-file archive this exercises the adaptor's deferred reading of skipped dictionary sections.
 TEST_CASE("clp-s-search-reads-only-required-dictionaries", "[clp-s][search]") {
     using ReadDictionaries = clp_s::ArchiveReader::ReadDictionaries;
     auto const single_file_archive = GENERATE(true, false);
@@ -1896,7 +1896,7 @@ TEST_CASE("clp-s-search-reads-only-required-dictionaries", "[clp-s][search]") {
             queries_results_and_dictionaries{
                     {R"aa(b: null)aa", {1}, {}, false},
                     {R"aa(a: "x")aa", {0}, {.var_dict = true}, false},
-                    {R"aa(c: 1)aa", {2}, {.var_dict = true, .array_dict = true}, false},
+                    {R"aa(c: 1)aa", {2}, {.array_dict = true}, false},
                     {R"aa(e: "y" OR c: 1)aa",
                      {2, 3},
                      {.var_dict = true, .array_dict = true},

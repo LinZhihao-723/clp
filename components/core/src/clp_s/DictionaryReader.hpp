@@ -34,7 +34,8 @@ public:
 
     // Constructors
     /**
-     * Binds this reader to a dictionary section; entries are loaded on the first `read_entries`.
+     * Binds this reader to a dictionary section; entries are loaded on the first `read_entries`, or
+     * when another method first needs them.
      * @param adaptor The adaptor for the archive containing the dictionary; must outlive this
      * reader.
      * @param dictionary_path The archive section holding the dictionary.
@@ -52,7 +53,7 @@ public:
      * load.
      * @throws Propagates exceptions from section checkout, entry reading, and section check-in.
      */
-    auto read_entries(bool lazy = false) -> void;
+    auto read_entries(bool lazy = false) const -> void;
 
     /**
      * @return Whether all entries have been read successfully (false does not imply retry safety).
@@ -62,7 +63,10 @@ public:
     /**
      * @return All dictionary entries
      */
-    std::vector<EntryType> const& get_entries() const { return m_entries; }
+    std::vector<EntryType> const& get_entries() const {
+        read_entries_if_needed();
+        return m_entries;
+    }
 
     /**
      * @param id
@@ -100,11 +104,16 @@ public:
 protected:
     ArchiveReaderAdaptor& m_adaptor;
     std::string m_dictionary_path;
-    ZstdDecompressor m_dictionary_decompressor;
-    std::vector<EntryType> m_entries;
+    mutable std::vector<EntryType> m_entries;
 
 private:
-    bool m_has_read_entries{false};
+    auto read_entries_if_needed() const -> void {
+        if (false == m_has_read_entries) {
+            read_entries(true);
+        }
+    }
+
+    mutable bool m_has_read_entries{false};
 };
 
 using LogShapeDictionaryReader = DictionaryReader<clpp::log_shape_id_t, VariableDictionaryEntry>;
@@ -114,7 +123,7 @@ using LogTypeDictionaryReader
         = DictionaryReader<clp::logtype_dictionary_id_t, LogTypeDictionaryEntry>;
 
 template <typename DictionaryIdType, typename EntryType>
-auto DictionaryReader<DictionaryIdType, EntryType>::read_entries(bool lazy) -> void {
+auto DictionaryReader<DictionaryIdType, EntryType>::read_entries(bool lazy) const -> void {
     if (m_has_read_entries) {
         return;
     }
@@ -124,26 +133,25 @@ auto DictionaryReader<DictionaryIdType, EntryType>::read_entries(bool lazy) -> v
 
     uint64_t num_dictionary_entries;
     dictionary_reader->read_numeric_value(num_dictionary_entries, false);
-    m_dictionary_decompressor.open(*dictionary_reader, cDecompressorFileReadBufferCapacity);
+    ZstdDecompressor dictionary_decompressor;
+    dictionary_decompressor.open(*dictionary_reader, cDecompressorFileReadBufferCapacity);
 
     // Read dictionary entries
-    m_entries.resize(num_dictionary_entries);
+    std::vector<EntryType> entries(num_dictionary_entries);
     for (size_t i = 0; i < num_dictionary_entries; ++i) {
-        auto& entry = m_entries[i];
-        entry.read_from_file(m_dictionary_decompressor, i, lazy);
+        entries[i].read_from_file(dictionary_decompressor, i, lazy);
     }
 
-    m_dictionary_decompressor.close();
+    dictionary_decompressor.close();
     dictionary_reader.reset();
     m_adaptor.checkin_reader_for_section(m_dictionary_path);
+    m_entries = std::move(entries);
     m_has_read_entries = true;
 }
 
 template <typename DictionaryIdType, typename EntryType>
 auto DictionaryReader<DictionaryIdType, EntryType>::get_entry(DictionaryIdType id) -> EntryType& {
-    if (false == m_has_read_entries) {
-        throw OperationFailed(ErrorCodeNotInit, __FILENAME__, __LINE__);
-    }
+    read_entries_if_needed();
     if (id >= m_entries.size()) {
         throw OperationFailed(ErrorCodeBadParam, __FILENAME__, __LINE__);
     }
@@ -155,7 +163,10 @@ template <typename DictionaryIdType, typename EntryType>
 std::string const&
 DictionaryReader<DictionaryIdType, EntryType>::get_value(DictionaryIdType id) const {
     if (id >= m_entries.size()) {
-        throw OperationFailed(ErrorCodeCorrupt, __FILENAME__, __LINE__);
+        read_entries_if_needed();
+        if (id >= m_entries.size()) {
+            throw OperationFailed(ErrorCodeCorrupt, __FILENAME__, __LINE__);
+        }
     }
     return m_entries[id].get_value();
 }
@@ -166,6 +177,7 @@ DictionaryReader<DictionaryIdType, EntryType>::get_entry_matching_value(
         std::string_view search_string,
         bool ignore_case
 ) const {
+    read_entries_if_needed();
     if (false == ignore_case) {
         // In case-sensitive match, there can be only one matched entry.
         if (auto const it = std::ranges::find_if(
@@ -199,6 +211,7 @@ void DictionaryReader<DictionaryIdType, EntryType>::get_entries_matching_wildcar
         bool ignore_case,
         std::unordered_set<EntryType const*>& entries
 ) const {
+    read_entries_if_needed();
     for (auto const& entry : m_entries) {
         if (clp::string_utils::wildcard_match_unsafe(
                     entry.get_value(),

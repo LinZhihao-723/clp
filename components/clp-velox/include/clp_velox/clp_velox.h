@@ -135,9 +135,9 @@ typedef struct clp_velox_stats {
     uint64_t num_batches;
     uint64_t total_nanos;  /* without waiting for another call */
     uint64_t open_nanos;   /* opening, metadata, schema matching */
-    uint64_t table_nanos;  /* reading and decompressing tables, and dictionaries of their columns */
-    uint64_t filter_nanos; /* evaluating the filter, in Velox or in clp-s */
-    uint64_t column_nanos; /* creating the vectors */
+    uint64_t table_nanos;  /* reading and decompressing tables */
+    uint64_t filter_nanos; /* evaluating the filter, in Velox or in clp-s, and its dictionaries */
+    uint64_t column_nanos; /* creating the vectors, and dictionaries of their columns */
     uint64_t aggregation_nanos;
     uint64_t num_schemas_counted; /* tables of which only the number of rows was needed */
     uint64_t num_values_viewed;   /* values that Velox read where clp-s decompressed them */

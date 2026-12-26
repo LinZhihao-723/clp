@@ -123,8 +123,8 @@ public:
     /**
      * Opens packed streams for reading.
      * @note In a single-file archive the dictionary sections must precede the tables section;
-     * opening the packed streams buffers the skipped dictionary sections so later lazy dictionary
-     * reads can succeed.
+     * opening the packed streams buffers the skipped dictionary sections, unless the archive is a
+     * local file, so later lazy dictionary reads can succeed.
      */
     auto open_packed_streams() -> void;
 

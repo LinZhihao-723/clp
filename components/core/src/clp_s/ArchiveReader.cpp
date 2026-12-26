@@ -519,21 +519,14 @@ auto ArchiveReader::make_column_reader(int32_t column_id, bool is_unordered_obje
         case NodeType::FormattedFloat:
             return std::make_unique<FormattedFloatColumnReader>(column_id);
         case NodeType::DictionaryFloat:
-            return std::make_unique<DictionaryFloatColumnReader>(
-                    column_id,
-                    get_variable_dictionary()
-            );
+            return std::make_unique<DictionaryFloatColumnReader>(column_id, m_var_dict);
         case NodeType::ClpString:
-            return std::make_unique<ClpStringColumnReader>(
-                    column_id,
-                    get_variable_dictionary(),
-                    get_log_type_dictionary()
-            );
+            return std::make_unique<ClpStringColumnReader>(column_id, m_var_dict, m_log_dict);
         case NodeType::VarString:
         case NodeType::UnstructurizedText:
             return std::make_unique<VariableStringColumnReader>(
                     column_id,
-                    get_variable_dictionary(),
+                    m_var_dict,
                     node.get_type()
             );
         case NodeType::Boolean:
@@ -544,8 +537,8 @@ auto ArchiveReader::make_column_reader(int32_t column_id, bool is_unordered_obje
             }
             return std::make_unique<ClpStringColumnReader>(
                     column_id,
-                    get_variable_dictionary(),
-                    get_array_dictionary(),
+                    m_var_dict,
+                    m_array_dict,
                     true
             );
         case NodeType::DeprecatedDateString:

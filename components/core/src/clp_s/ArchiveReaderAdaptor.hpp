@@ -88,7 +88,8 @@ public:
      * In a multi-file archive every section is its own file, so any number of sections can be
      * checked out at once, in any order. In a single-file archive the sections share one forward-
      * only stream, so only one stream section can be checked out at a time; any unread section the
-     * stream skips over is retained in memory (compressed) so that it can be checked out later.
+     * stream skips over is retained in memory (compressed) so that it can be checked out later. If
+     * the stream is a local file, it is only read into memory once it is checked out.
      * Buffered bytes are released when the section is checked in or when this adaptor is destroyed.
      * Readers over buffered bytes must be destroyed before check-in.
      * @param section
@@ -187,7 +188,7 @@ private:
 
     /**
      * Checks out a reader for a given section of the single-file archive's stream, buffering the
-     * unread sections the stream skips over to reach it.
+     * unread sections the stream skips over to reach it, or recording them if it is a local file.
      *
      * A checked-in section may still have unread trailing bytes since a streaming decompressor can
      * produce all expected output before consuming the compressed frame's trailer. Such a section
@@ -202,6 +203,25 @@ private:
      */
     auto checkout_reader_for_sfa_section(std::string_view section)
             -> std::unique_ptr<clp::ReaderInterface>;
+
+    /**
+     * @return Whether the archive is a file that the adaptor opened, so that it can seek backwards.
+     */
+    [[nodiscard]] auto is_local_file() const -> bool {
+        return InputSource::Filesystem == m_archive_path.source
+               && false == m_archive_path.path.empty();
+    }
+
+    /**
+     * Reads a section of the single-file archive's stream into `m_buffered_sections`.
+     * @param section
+     * @param begin_offset
+     * @param end_offset
+     * @return The section's buffered bytes.
+     * @throws OperationFailed on any I/O error.
+     */
+    auto buffer_section(std::string const& section, size_t begin_offset, size_t end_offset)
+            -> ystdlib::containers::Array<char> const&;
 
     /**
      * @param section_it An iterator into `m_archive_file_info.files`.
@@ -250,6 +270,8 @@ private:
     std::optional<std::string> m_current_reader_holder;
     std::unordered_set<std::string> m_checked_in_sections;
     std::unordered_map<std::string, ystdlib::containers::Array<char>> m_buffered_sections;
+    // Sections of a local file that the stream skipped, with their begin and end offsets.
+    std::unordered_map<std::string, std::pair<size_t, size_t>> m_skipped_sections;
     std::shared_ptr<TimestampDictionaryReader> m_timestamp_dictionary;
     std::shared_ptr<clp::ReaderInterface> m_reader;
     std::vector<RangeIndexEntry> m_range_index;

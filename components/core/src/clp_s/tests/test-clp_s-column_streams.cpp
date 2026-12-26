@@ -23,6 +23,9 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <fmt/format.h>
 
+#include <clp/ErrorCode.hpp>
+#include <clp/FileReader.hpp>
+#include <clp/ReaderInterface.hpp>
 #include <clp_s/archive_constants.hpp>
 #include <clp_s/ArchiveReader.hpp>
 #include <clp_s/ColumnReader.hpp>
@@ -148,6 +151,31 @@ public:
     std::unordered_map<int32_t, clp_s::BaseColumnReader*> m_column_map;
 };
 
+/**
+ * Reads a file that can't be sought backwards, like a network stream.
+ */
+class ForwardOnlyReader : public clp::ReaderInterface {
+public:
+    explicit ForwardOnlyReader(std::string const& path) : m_reader{path} {}
+
+    auto try_read(char* buf, size_t num_bytes_to_read, size_t& num_bytes_read)
+            -> clp::ErrorCode override {
+        return m_reader.try_read(buf, num_bytes_to_read, num_bytes_read);
+    }
+
+    auto try_seek_from_begin(size_t pos) -> clp::ErrorCode override {
+        if (pos < m_reader.get_pos()) {
+            return clp::ErrorCode_Unsupported;
+        }
+        return m_reader.try_seek_from_begin(pos);
+    }
+
+    auto try_get_pos(size_t& pos) -> clp::ErrorCode override { return m_reader.try_get_pos(pos); }
+
+private:
+    clp::FileReader m_reader;
+};
+
 struct Options {
     bool single_file{false};
     bool structurize_arrays{false};
@@ -173,6 +201,13 @@ auto decompress(std::string const& archive_path, bool ordered) -> std::string;
 
 auto search(
         std::string const& archive_path,
+        std::string const& query,
+        bool should_output_metadata,
+        bool should_marshal_records
+) -> std::vector<CollectingOutputHandler::Result>;
+
+auto search(
+        std::shared_ptr<clp_s::ArchiveReader> const& reader,
         std::string const& query,
         bool should_output_metadata,
         bool should_marshal_records
@@ -409,10 +444,23 @@ auto search(
         bool should_output_metadata,
         bool should_marshal_records
 ) -> std::vector<CollectingOutputHandler::Result> {
+    return search(
+            open_reader(archive_path),
+            query,
+            should_output_metadata,
+            should_marshal_records
+    );
+}
+
+auto search(
+        std::shared_ptr<clp_s::ArchiveReader> const& reader,
+        std::string const& query,
+        bool should_output_metadata,
+        bool should_marshal_records
+) -> std::vector<CollectingOutputHandler::Result> {
     using clp_s::search::ast::EmptyExpr;
 
     std::vector<CollectingOutputHandler::Result> results;
-    auto const reader{open_reader(archive_path)};
     std::istringstream stream{query};
     auto expr{clp_s::search::kql::parse_kql_expression(stream)};
     REQUIRE(nullptr != expr);
@@ -443,7 +491,8 @@ auto search(
             ),
             false
     };
-    REQUIRE(output.filter());
+    auto const is_successful{output.filter()};
+    REQUIRE(is_successful);
     return results;
 }
 
@@ -721,6 +770,166 @@ TEST_CASE("clp-s-column-streams-needed-columns", "[clp-s][column_streams]") {
     if (should_extract_timestamp) {
         REQUIRE(1'679'000'000'000 == schema_reader.get_next_timestamp());
     }
+}
+
+TEST_CASE("clp-s-lazy-dictionaries-searches", "[clp-s][column_streams][lazy_dictionaries]") {
+    using ReadDictionaries = clp_s::ArchiveReader::ReadDictionaries;
+
+    TestOutputCleaner const cleaner{{std::string{cTestDirectory}}};
+    auto const min_table_size{GENERATE(std::optional<size_t>{}, std::optional<size_t>{0})};
+    auto const single_file{GENERATE(false, true)};
+    CAPTURE(min_table_size.has_value(), single_file);
+    auto const path{
+            compress("archive", create_events(cNumEvents), {.single_file = single_file}, min_table_size)
+    };
+
+    std::vector<std::tuple<std::string, bool, ReadDictionaries>> const cases{
+            {"*", false, {}},
+            {"i > 100", false, {}},
+            {"f >= 1.5 OR neg: 0", false, {}},
+            {"NOT b: true", false, {}},
+            {"n: null", false, {}},
+            {"ts > timestamp(\"2023-03-22T12:34:00.900Z\")", false, {}},
+            {"v: w1", false, {.var_dict = true}},
+            {"s: \"user 1*\"", false, {.var_dict = true, .log_type_dict = true}},
+            {"arr: 3", false, {.var_dict = true, .array_dict = true}},
+            // The only string of these events is `deep <integer>`.
+            {"n: null", true, {.log_type_dict = true}},
+            {"v: w1", true, {.var_dict = true, .array_dict = true}},
+            {"i > 100", true, {.var_dict = true, .log_type_dict = true, .array_dict = true}}
+    };
+    for (auto const& [query, should_marshal_records, expected] : cases) {
+        for (auto const should_output_metadata : {false, true}) {
+            CAPTURE(query, should_marshal_records, should_output_metadata);
+            auto const reader{open_reader(path)};
+            REQUIRE_FALSE(
+                    search(reader, query, should_output_metadata, should_marshal_records).empty()
+            );
+            auto const actual{reader->get_read_dictionaries()};
+            CAPTURE(actual.var_dict, actual.log_type_dict, actual.array_dict);
+            REQUIRE((expected == actual));
+        }
+    }
+}
+
+TEST_CASE("clp-s-lazy-dictionaries-sources", "[clp-s][column_streams][lazy_dictionaries]") {
+    using ReadDictionaries = clp_s::ArchiveReader::ReadDictionaries;
+
+    TestOutputCleaner const cleaner{{std::string{cTestDirectory}}};
+    auto const min_table_size{GENERATE(std::optional<size_t>{}, std::optional<size_t>{0})};
+    auto const events{create_events(cNumEvents)};
+    auto const directory_path{compress("directory", events, {}, min_table_size)};
+    auto const file_path{compress("file", events, {.single_file = true}, min_table_size)};
+
+    auto const read_messages{[](clp_s::ArchiveReader& reader,
+                                bool should_load_all_tables_first,
+                                bool should_read_dictionaries_first) -> std::string {
+        if (should_read_dictionaries_first) {
+            reader.read_dictionaries_and_metadata();
+        } else {
+            REQUIRE_FALSE(reader.read_metadata().has_error());
+        }
+        reader.open_packed_streams();
+        std::string text;
+        std::string message;
+        if (should_load_all_tables_first) {
+            auto const tables{reader.read_all_tables()};
+            REQUIRE((should_read_dictionaries_first
+                     || ReadDictionaries{} == reader.get_read_dictionaries()));
+            for (auto const& table : tables) {
+                while (table->get_next_message(message)) {
+                    text += message;
+                }
+            }
+            return text;
+        }
+        for (auto const schema_id : reader.get_schema_ids()) {
+            auto& table{reader.read_schema_table(schema_id, false, true)};
+            while (table.get_next_message(message)) {
+                text += message;
+            }
+        }
+        return text;
+    }};
+
+    auto const expected{read_messages(*open_reader(directory_path), false, true)};
+    REQUIRE((expected.size() > 100 * cNumEvents / 2));
+    for (auto const should_load_all_tables_first : {false, true}) {
+        CAPTURE(should_load_all_tables_first);
+        for (auto const& path : {directory_path, file_path}) {
+            CAPTURE(path);
+            REQUIRE((expected
+                     == read_messages(*open_reader(path), should_load_all_tables_first, false)));
+        }
+        clp_s::ArchiveReader forward_only_reader{
+                std::make_shared<ForwardOnlyReader>(file_path),
+                "archive",
+                clp_s::ArchiveReader::Options{}
+        };
+        REQUIRE((expected
+                 == read_messages(forward_only_reader, should_load_all_tables_first, false)));
+    }
+}
+
+TEST_CASE("clp-s-lazy-dictionaries-damaged", "[clp-s][column_streams][lazy_dictionaries]") {
+    TestOutputCleaner const cleaner{{std::string{cTestDirectory}}};
+    auto const min_table_size{GENERATE(std::optional<size_t>{}, std::optional<size_t>{0})};
+    auto const single_file{GENERATE(false, true)};
+    auto const [section, query, key]{GENERATE(
+            std::tuple{clp_s::constants::cArchiveVarDictFile, "v: w1", "v"},
+            std::tuple{clp_s::constants::cArchiveLogDictFile, "s: \"user 1*\"", "s"},
+            std::tuple{clp_s::constants::cArchiveArrayDictFile, "arr: 3", "arr"}
+    )};
+    CAPTURE(min_table_size.has_value(), single_file, query);
+
+    auto const events{create_events(cNumEvents)};
+    auto const directory_path{compress("directory", events, {}, min_table_size)};
+    auto const dictionary_path{directory_path + std::string{section}};
+    auto const dictionary{read_file(dictionary_path)};
+    auto const path{
+            single_file ? compress("file", events, {.single_file = true}, min_table_size)
+                        : directory_path
+    };
+    auto const num_results{search(path, "i > 100", true, false).size()};
+    REQUIRE((0 < num_results));
+
+    // The number of entries stays as it is.
+    std::string const damage(dictionary.size() - sizeof(uint64_t), '\xff');
+    auto const damaged_path{single_file ? path : dictionary_path};
+    auto content{read_file(damaged_path)};
+    auto const begin_pos{content.find(dictionary)};
+    REQUIRE((std::string::npos != begin_pos));
+    content.replace(begin_pos + sizeof(uint64_t), damage.size(), damage);
+    std::ofstream{damaged_path, std::ios::binary | std::ios::trunc} << content;
+
+    REQUIRE((num_results == search(path, "i > 100", true, false).size()));
+    REQUIRE_THROWS_AS(search(path, query, true, false), clp_s::TraceableException);
+    REQUIRE_THROWS_AS(search(path, "i > 100", true, true), clp_s::TraceableException);
+
+    auto const reader{open_reader(path)};
+    REQUIRE_FALSE(reader->read_metadata().has_error());
+    reader->open_packed_streams();
+    size_t num_columns{0};
+    for (auto const schema_id : reader->get_schema_ids()) {
+        ColumnCapture capture;
+        reader->read_schema_table(schema_id, false, false).initialize_filter(capture);
+        for (auto* const column : capture.m_columns) {
+            if (key != reader->get_schema_tree()->get_node(column->get_id()).get_key_name()) {
+                continue;
+            }
+            ++num_columns;
+            std::string buffer;
+            for (size_t i{0}; i < 3; ++i) {
+                REQUIRE_THROWS_AS(column->extract_value(0), clp_s::TraceableException);
+                REQUIRE_THROWS_AS(
+                        column->extract_escaped_string_value_into_buffer(0, buffer),
+                        clp_s::TraceableException
+                );
+                REQUIRE(buffer.empty());
+            }
+        }
+    }
+    REQUIRE((0 < num_columns));
 }
 
 TEST_CASE("clp-s-column-streams-damaged-metadata", "[clp-s][column_streams]") {

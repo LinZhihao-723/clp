@@ -240,7 +240,7 @@ TEST_CASE("clp_velox-stats-timers", "[clp_velox][stats]") {
 
     query.filter_rows_in_clp_s = true;
 
-    // The dictionary of `s` is read with the table, or by a filter that searches it.
+    // The dictionary of `s` is only read by a filter that searches it.
     auto const unfiltered{run(query)};
     REQUIRE((CLP_VELOX_OK == unfiltered.status));
     REQUIRE((unfiltered.stats.filter_nanos < unfiltered.stats.table_nanos));
