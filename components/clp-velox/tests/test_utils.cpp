@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -98,6 +99,10 @@ TestArchive::TestArchive(std::span<std::string const> events, Options const& opt
     parser_option.target_encoded_size = cTargetEncodedSize;
     parser_option.max_document_size = cMaxDocumentSize;
     parser_option.min_table_size = cMinTableSize;
+    parser_option.column_stream_min_table_size
+            = options.column_stream_min_table_size.has_value()
+                      ? options.column_stream_min_table_size
+                      : get_default_column_stream_min_table_size();
     parser_option.compression_level = cCompressionLevel;
     parser_option.retain_float_format = options.retain_float_format;
     parser_option.single_file_archive = options.single_file;
@@ -130,6 +135,7 @@ TestArchive::TestArchive(std::function<void(clp_s::ArchiveWriter&)> const& write
              .print_archive_stats = false,
              .single_file_archive = true,
              .min_table_size = cMinTableSize,
+             .column_stream_min_table_size = get_default_column_stream_min_table_size(),
              .authoritative_timestamp = {},
              .authoritative_timestamp_namespace = {},
              .parsing_spec = {}}
@@ -161,6 +167,15 @@ auto TestArchive::find_archive() -> void {
         m_path = entry.path().string();
     }
     REQUIRE_FALSE(m_path.empty());
+}
+
+auto get_default_column_stream_min_table_size() -> std::optional<size_t> {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): the tests don't change the environment.
+    auto const* const value{std::getenv("CLP_S_TEST_COLUMN_STREAM_MIN_TABLE_SIZE")};
+    if (nullptr == value) {
+        return std::nullopt;
+    }
+    return std::stoull(value);
 }
 
 auto append_event(clp_s::ArchiveWriter& writer, std::span<Field const> fields) -> void {

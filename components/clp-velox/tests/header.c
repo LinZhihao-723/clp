@@ -17,7 +17,7 @@ ASSERT_LAYOUT(clp_velox_column, 24, 8);
 ASSERT_LAYOUT(clp_velox_aggregate, 8, 4);
 ASSERT_LAYOUT(clp_velox_request, 112, 8);
 ASSERT_LAYOUT(clp_velox_value, 24, 8);
-ASSERT_LAYOUT(clp_velox_stats, 112, 8);
+ASSERT_LAYOUT(clp_velox_stats, 128, 8);
 
 ASSERT_OFFSET(clp_velox_init_options, max_free_memory, 8);
 ASSERT_OFFSET(clp_velox_request, archive, 0);

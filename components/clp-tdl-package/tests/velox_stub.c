@@ -282,7 +282,9 @@ int32_t clp_velox_aggregate_archive(
             .aggregation_nanos = 11,
             .num_schemas_counted = 12,
             .num_values_viewed = 13,
-            .num_values_copied = 14
+            .num_values_copied = 14,
+            .num_table_bytes_decompressed = 15,
+            .num_table_bytes_read = 16
     };
     return read_values(command + 7, values, num_values);
 }

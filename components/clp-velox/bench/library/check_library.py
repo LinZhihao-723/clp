@@ -17,7 +17,7 @@ from pathlib import Path
 
 SOURCE_FILESYSTEM = 0
 HAS_BEGIN, HAS_END, FILTER_ROWS_IN_CLP_S = 1, 2, 8
-ABI_VERSION = 3
+ABI_VERSION = 4
 LOG_LEVEL_WARNING = 1
 TYPES = {"BIGINT": 0, "DOUBLE": 1, "TIMESTAMP": 2}
 FUNCTIONS = {"count": 0, "sum": 1, "min": 2, "max": 3}
@@ -100,6 +100,8 @@ STAT_NAMES = (
     "num_schemas_counted",
     "num_values_viewed",
     "num_values_copied",
+    "num_table_bytes_decompressed",
+    "num_table_bytes_read",
 )
 
 
@@ -296,7 +298,9 @@ def main():
                 f"{query['id']} {row_filter}: {stats['num_rows_matched']} of"
                 f" {stats['num_rows_scanned']} rows; tables {stats['num_schemas_scanned']} read,"
                 f" {stats['num_schemas_counted']} counted; values {stats['num_values_viewed']}"
-                f" viewed, {stats['num_values_copied']} copied; ms: {', '.join(parts)}",
+                f" viewed, {stats['num_values_copied']} copied; table bytes"
+                f" {stats['num_table_bytes_read']} read, {stats['num_table_bytes_decompressed']}"
+                f" decompressed; ms: {', '.join(parts)}",
                 flush=True,
             )
     if clock_rates:

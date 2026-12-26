@@ -9,6 +9,10 @@ BENCH=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # archives, see README.md. CLP's own default, 268435456 (256 MiB), gives 260. Set ARCHIVES and BENCH_WORK too when you
 # change it.
 : "${TARGET_ARCHIVE_SIZE:=1073741824}"
+# archive_output.column_stream_min_table_size of CLP, in bytes: tables of at least this size get a compressed stream for
+# each column. 0: all tables. Empty: no table, which is the format of round one. Set ARCHIVES and BENCH_WORK too when you
+# change it.
+: "${COLUMN_STREAM_MIN_TABLE_SIZE:=}"
 : "${DATASET:=mongodb}"
 : "${TIMESTAMP_KEY:=t.\$date}"
 # A CLP package directory (output of `task package` in CLP), and its image with the Spider worker.

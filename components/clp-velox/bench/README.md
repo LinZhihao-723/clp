@@ -44,6 +44,7 @@ Set these variables, or change the defaults in `config.sh`:
 | `MONGODB_TAR` | LAB's `mongodb.tar.gz`, 1.6 GB. Default: `~/log-data/mongodb.tar.gz` |
 | `ARCHIVES` | Where the finished archives go. Default: `~/log-data/mongodb-clp-archives-1gib` |
 | `TARGET_ARCHIVE_SIZE` | CLP's `archive_output.target_archive_size` in bytes. Default here: 1073741824 (1 GiB). CLP's default gives 260 archives, see above |
+| `COLUMN_STREAM_MIN_TABLE_SIZE` | CLP's `archive_output.column_stream_min_table_size` in bytes: tables of at least this size get a compressed stream for each column, so that a query reads only the columns it needs. 0: all tables. Default: not set, the format of round one. Needs a CLP with this setting, and queries need a library that reads archive format 0.8.0. `compress` prints the format of the archives |
 | `INGEST_WORKERS` | Compression tasks at the same time. Default: 8. It doesn't change which files share a task. One `clp-s` needs up to 0.42 GB with four files per task, plus the page cache of the raw logs |
 | `BENCH_WORK` | Temporary files, about 80 GB. Default: `~/clp-velox-bench/work` |
 | `CLP_PACKAGE`, `WORKER_IMAGE` | A CLP package directory (`task package`) and its image with the Spider worker (`task docker-images:spider-worker`), both from CLP `649bf0ed` |
@@ -61,7 +62,7 @@ bench/dataset/all.sh new start  # only the steps from `new` to `start`
 | `oracle` | Builds the oracle, computes the profile and the expected results, and fails if they differ from `queries.json` | `oracle/run.sh` |
 | `extract` | Unpacks the logs and compares them with `dataset/manifest.tsv` | `dataset/extract.sh` |
 | `new`, `start`, `stop` | A CLP deployment of its own, with its state in `BENCH_WORK` | `dataset/deployment.sh` |
-| `compress` | One compression job into the dataset `mongodb`, with the timestamp key `t.$date` and CLP's default settings except the target archive size | `dataset/compress.sh` |
+| `compress` | One compression job into the dataset `mongodb`, with the timestamp key `t.$date` and CLP's default settings except the target archive size and, if set, the column streams | `dataset/compress.sh` |
 | `check-metadata` | Compares the database with the files, the number of events and the time range | `dataset/check-metadata.sh` |
 | `check-archives` | Decompresses every archive and computes all 16 queries from the text again | `dataset/check-archives.sh` |
 | `check-kql` | Compares the KQL of each query with the oracle, through the count of `clp-s` | `dataset/check_kql.py` |

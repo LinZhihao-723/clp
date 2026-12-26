@@ -202,6 +202,8 @@ fn aggregate_archive<const NUM_AGGREGATES: usize>(
         num_schemas_counted = stats.num_schemas_counted,
         num_values_viewed = stats.num_values_viewed,
         num_values_copied = stats.num_values_copied,
+        num_table_bytes_decompressed = stats.num_table_bytes_decompressed,
+        num_table_bytes_read = stats.num_table_bytes_read,
         max_free_memory = library.max_free_memory(),
         "CLP archive aggregation task completed successfully."
     );

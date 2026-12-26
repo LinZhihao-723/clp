@@ -1,5 +1,6 @@
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <random>
 #include <string>
 #include <utility>
@@ -7,6 +8,7 @@
 
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <fmt/format.h>
 
 #include <clp_velox/clp_velox.h>
@@ -156,9 +158,12 @@ TEST_CASE("clp_velox-row_filters-random", "[clp_velox][row_filter]") {
     }
 }
 
-// The columns of a table are stored one after the other, so the booleans, which come first, decide
-// how the numbers are aligned, and the last number ends where the table ends.
+// In a table with one stream, the columns are stored one after the other, so the booleans, which
+// come first, decide how the numbers are aligned, and the last number ends where the table ends.
+// With a stream for each column, all numbers are aligned.
 TEST_CASE("clp_velox-row_filters-alignment", "[clp_velox][row_filter]") {
+    auto const has_column_streams{GENERATE(false, true)};
+    CAPTURE(has_column_streams);
     uint64_t num_values_viewed{0};
     uint64_t num_values_copied{0};
     for (int num_rows{1}; num_rows <= 70; ++num_rows) {
@@ -177,7 +182,11 @@ TEST_CASE("clp_velox-row_filters-alignment", "[clp_velox][row_filter]") {
                         )
                 );
             }
-            TestArchive const archive{events};
+            TestArchive const archive{
+                    events,
+                    {.column_stream_min_table_size
+                     = has_column_streams ? 0 : std::numeric_limits<size_t>::max()}
+            };
             for (auto const& [path, type] :
                  std::vector<std::pair<std::string, ColumnType>>{
                          {"i", ColumnType::Int64},
@@ -208,7 +217,7 @@ TEST_CASE("clp_velox-row_filters-alignment", "[clp_velox][row_filter]") {
         }
     }
     REQUIRE((0 < num_values_viewed));
-    REQUIRE((0 < num_values_copied));
+    REQUIRE((has_column_streams == (0 == num_values_copied)));
 }
 
 TEST_CASE("clp_velox-row_filters-unsupported", "[clp_velox][row_filter]") {

@@ -1,6 +1,7 @@
 #ifndef CLP_VELOX_TESTS_TEST_UTILS_HPP
 #define CLP_VELOX_TESTS_TEST_UTILS_HPP
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -58,6 +59,8 @@ public:
         bool use_clpp_flavour{false};
         bool single_file{true};
         bool structurize_arrays{false};
+        // Empty: the value of `get_default_column_stream_min_table_size`.
+        std::optional<size_t> column_stream_min_table_size{std::nullopt};
     };
 
     // Constructors
@@ -106,6 +109,12 @@ private:
     TemporaryDirectory m_directory;
     std::string m_path;
 };
+
+/**
+ * @return The value of the environment variable `CLP_S_TEST_COLUMN_STREAM_MIN_TABLE_SIZE`, which
+ * runs the tests with another archive format, or std::nullopt if it isn't set.
+ */
+[[nodiscard]] auto get_default_column_stream_min_table_size() -> std::optional<size_t>;
 
 struct Field {
     clp_s::NodeType type{};

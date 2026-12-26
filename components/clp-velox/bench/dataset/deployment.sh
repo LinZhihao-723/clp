@@ -25,6 +25,7 @@ archive_output:
   storage: {type: fs, directory: $W/var/data/archives}
   retention_period: null
   target_archive_size: $TARGET_ARCHIVE_SIZE
+  ${COLUMN_STREAM_MIN_TABLE_SIZE:+column_stream_min_table_size: $COLUMN_STREAM_MIN_TABLE_SIZE}
 stream_output: {storage: {type: fs, directory: $W/var/data/streams}}
 bundled: [database, results_cache]
 database: {type: mariadb, host: localhost, port: $((P + 306))}

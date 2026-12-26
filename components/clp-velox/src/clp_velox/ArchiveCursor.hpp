@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <unordered_set>
 #include <vector>
 
 #include <clp_s/ArchiveReader.hpp>
@@ -111,6 +112,14 @@ private:
     [[nodiscard]] auto load_next_table() -> bool;
 
     /**
+     * @param schema_id
+     * @param node_ids The nodes whose columns are needed.
+     * @return The table's reader, in which other columns may not be readable.
+     */
+    [[nodiscard]] auto read_table(int32_t schema_id, std::unordered_set<int32_t> const& node_ids)
+            -> clp_s::SchemaReader&;
+
+    /**
      * Looks up the columns in the current table.
      *
      * @param schema_id
@@ -135,6 +144,7 @@ private:
     size_t m_num_columns{0};
     bool m_filter_rows_in_clp_s{false};
     RowFilter m_row_filter;
+    std::unordered_set<int32_t> m_needed_node_ids;
     int64_t m_condition_idx{0};
 };
 

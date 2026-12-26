@@ -20,6 +20,7 @@ cat > "$ARCHIVES/versions.txt" <<TXT
 ARCHIVE SIZE: archive_output.target_archive_size was $TARGET_ARCHIVE_SIZE bytes. CLP's default is 268435456 (256 MiB).
   1073741824 (1 GiB) gives 65 tasks with four raw files each for this dataset, and 66 archives here. The default
   gives 260: each raw file is just above 256 MiB and becomes an archive of its own. README.md has the config lines.
+COLUMN STREAMS: archive_output.column_stream_min_table_size was ${COLUMN_STREAM_MIN_TABLE_SIZE:-not set}.
 archives: $(find "$A" -type f | wc -l)
 clp package version: $(cat "$CLP_PACKAGE/VERSION")
 clp revision: ${CLP_REVISION:-unknown}

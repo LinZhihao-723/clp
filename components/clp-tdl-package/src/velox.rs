@@ -158,6 +158,8 @@ pub struct ArchiveStats {
     pub num_schemas_counted: u64,
     pub num_values_viewed: u64,
     pub num_values_copied: u64,
+    pub num_table_bytes_decompressed: u64,
+    pub num_table_bytes_read: u64,
 }
 
 /// The loaded and initialized library. It stays loaded until the process ends.
@@ -406,7 +408,7 @@ pub fn library(max_free_memory: u64) -> Result<&'static VeloxLibrary, &'static L
         .as_ref()
 }
 
-const ABI_VERSION: u32 = 3;
+const ABI_VERSION: u32 = 4;
 const STATUS_OK: i32 = 0;
 const LOG_LEVEL_WARNING: i32 = 1;
 const SOURCE_FILESYSTEM: i32 = 0;
@@ -427,7 +429,7 @@ const _: () = {
     assert!(8 == size_of::<RawAggregate>() && 4 == align_of::<RawAggregate>());
     assert!(112 == size_of::<RawRequest>());
     assert!(24 == size_of::<RawValue>());
-    assert!(112 == size_of::<ArchiveStats>());
+    assert!(128 == size_of::<ArchiveStats>());
 
     assert!(0 == offset_of!(RawRequest, archive));
     assert!(40 == offset_of!(RawRequest, query));
@@ -884,6 +886,8 @@ mod tests {
                     num_schemas_counted: 12,
                     num_values_viewed: 13,
                     num_values_copied: 14,
+                    num_table_bytes_decompressed: 15,
+                    num_table_bytes_read: 16,
                 },
             }
         );

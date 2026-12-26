@@ -12,7 +12,7 @@ extern "C" {
     #define CLP_VELOX_NOEXCEPT
 #endif
 
-#define CLP_VELOX_ABI_VERSION 3
+#define CLP_VELOX_ABI_VERSION 4
 
 /* Status codes. Only CLP_VELOX_OK means that the outputs are valid. */
 #define CLP_VELOX_OK 0
@@ -142,6 +142,8 @@ typedef struct clp_velox_stats {
     uint64_t num_schemas_counted; /* tables of which only the number of rows was needed */
     uint64_t num_values_viewed;   /* values that Velox read where clp-s decompressed them */
     uint64_t num_values_copied;   /* 0 for num_values_* with CLP_VELOX_FILTER_ROWS_IN_CLP_S */
+    uint64_t num_table_bytes_decompressed;
+    uint64_t num_table_bytes_read; /* compressed; may include the following table's first bytes */
 } clp_velox_stats;
 
 CLP_VELOX_API uint32_t clp_velox_abi_version(void) CLP_VELOX_NOEXCEPT;

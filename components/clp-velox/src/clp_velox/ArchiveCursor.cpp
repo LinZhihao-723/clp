@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -350,6 +351,10 @@ auto ArchiveCursor::initialize(ArchiveScan const& scan, std::span<Column const> 
     }
 
     m_projection->resolve_columns(*m_archive_reader->get_schema_tree());
+    for (size_t column_idx{0}; column_idx < m_num_columns; ++column_idx) {
+        auto const node_ids{m_projection->get_matched_nodes(column_idx)};
+        m_needed_node_ids.insert(node_ids.begin(), node_ids.end());
+    }
 
     if (auto const result{m_archive_reader->read_metadata()}; result.has_error()) {
         auto const error{result.error()};
@@ -383,6 +388,9 @@ auto ArchiveCursor::initialize(ArchiveScan const& scan, std::span<Column const> 
                 *m_archive_reader->get_schema_tree()
         );
         m_column_readers.resize(m_num_columns + m_row_filter.columns.size(), nullptr);
+        for (auto const& column : m_row_filter.columns) {
+            m_needed_node_ids.emplace(column.node_id);
+        }
         m_archive_reader->open_packed_streams();
         m_matched_schema_ids = std::move(matched_schema_ids);
         m_stats->num_schemas_matched += m_matched_schema_ids.size();
@@ -416,10 +424,7 @@ auto ArchiveCursor::load_next_table() -> bool {
                 std::ranges::fill(m_column_readers, nullptr);
                 ++m_stats->num_schemas_counted;
             } else {
-                {
-                    ScopedTimer const timer{m_stats->table_nanos};
-                    schema_reader = &m_archive_reader->read_schema_table(schema_id, false, false);
-                }
+                schema_reader = &read_table(schema_id, m_needed_node_ids);
                 find_columns(schema_id, *schema_reader);
                 ++m_stats->num_schemas_scanned;
             }
@@ -436,10 +441,9 @@ auto ArchiveCursor::load_next_table() -> bool {
             }
         }
 
-        {
-            ScopedTimer const timer{m_stats->table_nanos};
-            schema_reader = &m_archive_reader->read_schema_table(schema_id, false, false);
-        }
+        auto node_ids{m_query_runner->get_needed_node_ids()};
+        node_ids.insert(m_needed_node_ids.begin(), m_needed_node_ids.end());
+        schema_reader = &read_table(schema_id, node_ids);
         find_columns(schema_id, *schema_reader);
         {
             ScopedTimer const timer{m_stats->filter_nanos};
@@ -453,6 +457,19 @@ auto ArchiveCursor::load_next_table() -> bool {
         return true;
     }
     return false;
+}
+
+auto ArchiveCursor::read_table(int32_t schema_id, std::unordered_set<int32_t> const& node_ids)
+        -> clp_s::SchemaReader& {
+    ScopedTimer const timer{m_stats->table_nanos};
+    auto const num_compressed_bytes{m_archive_reader->get_num_compressed_table_bytes_read()};
+    auto const num_decompressed_bytes{m_archive_reader->get_num_decompressed_table_bytes()};
+    auto& schema_reader{m_archive_reader->read_schema_table(schema_id, false, false, &node_ids)};
+    m_stats->num_table_bytes_read
+            += m_archive_reader->get_num_compressed_table_bytes_read() - num_compressed_bytes;
+    m_stats->num_table_bytes_decompressed
+            += m_archive_reader->get_num_decompressed_table_bytes() - num_decompressed_bytes;
+    return schema_reader;
 }
 
 auto ArchiveCursor::find_columns(int32_t schema_id, clp_s::SchemaReader& schema_reader) -> void {

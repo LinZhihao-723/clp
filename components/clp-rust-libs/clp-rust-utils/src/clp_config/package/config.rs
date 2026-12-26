@@ -494,6 +494,7 @@ pub struct ArchiveOutput {
     pub target_encoded_file_size: u64,
     pub target_segment_size: u64,
     pub compression_level: u8,
+    pub column_stream_min_table_size: Option<u64>,
     pub retention_period: Option<NonZeroU64>,
 }
 
@@ -543,6 +544,7 @@ impl Default for ArchiveOutput {
             target_encoded_file_size: 256 * 1024 * 1024,
             target_segment_size: 256 * 1024 * 1024,
             compression_level: 3,
+            column_stream_min_table_size: None,
             retention_period: None,
         }
     }

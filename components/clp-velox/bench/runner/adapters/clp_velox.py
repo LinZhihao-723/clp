@@ -17,7 +17,8 @@ from adapters.base import BENCH, Adapter, Answer, EngineError, Resources, contai
 POLL_INTERVAL_MS = 1
 STATS = ("total_nanos", "open_nanos", "table_nanos", "filter_nanos", "column_nanos", "aggregation_nanos",
          "num_schemas_matched", "num_schemas_scanned", "num_schemas_counted", "num_rows_scanned", "num_rows_matched",
-         "num_batches", "num_values_viewed", "num_values_copied")
+         "num_batches", "num_values_viewed", "num_values_copied", "num_table_bytes_decompressed",
+         "num_table_bytes_read")
 STARTED = "CLP archive aggregation task started."
 COMPLETED = "CLP archive aggregation task completed successfully."
 # The messages that give the time line of a task, and their names in the results.

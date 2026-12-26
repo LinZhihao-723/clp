@@ -707,6 +707,7 @@ class ArchiveOutput(BaseModel):
     target_encoded_file_size: PositiveInt = 256 * 1024 * 1024  # 256 MiB
     target_segment_size: PositiveInt = 256 * 1024 * 1024  # 256 MiB
     compression_level: ZstdCompressionLevel = 3
+    column_stream_min_table_size: NonNegativeInt | None = None
     retention_period: PositiveInt | None = None
 
     def set_directory(self, directory: pathlib.Path):

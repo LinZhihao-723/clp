@@ -330,7 +330,8 @@ TEST_CASE("clp_velox-errors-truncated_archive", "[clp_velox][errors]") {
     auto const query{create_query(path.string(), "x", ColumnType::Int64)};
 
     write_file(path, content);
-    REQUIRE((CLP_VELOX_OK == run(query).status));
+    auto const intact_outcome{run(query)};
+    REQUIRE((CLP_VELOX_OK == intact_outcome.status));
 
     std::vector<size_t> sizes{content.size() - 1, content.size() - 100};
     for (size_t i{1}; i < 10; ++i) {
@@ -340,6 +341,13 @@ TEST_CASE("clp_velox-errors-truncated_archive", "[clp_velox][errors]") {
         CAPTURE(size, content.size());
         write_file(path, std::string_view{content}.substr(0, size));
         auto const outcome{run(query)};
+        if (get_default_column_stream_min_table_size().has_value()
+            && CLP_VELOX_OK == outcome.status)
+        {
+            // The missing bytes can belong to columns that the query doesn't need.
+            REQUIRE((intact_outcome.values == outcome.values));
+            continue;
+        }
         REQUIRE((CLP_VELOX_ARCHIVE_READ == outcome.status));
         REQUIRE_FALSE(outcome.message.empty());
     }

@@ -228,6 +228,7 @@ pub(super) fn compress<SourceType: Source>(
         &clp_s_bin,
         &archive_dir,
         clp_s_option,
+        config.archive_output.column_stream_min_table_size,
         &clp_s_input,
         &ArchiveFinisher {
             destination,
@@ -525,6 +526,7 @@ fn run_compression(
     clp_s_bin: &Path,
     archive_dir: &Path,
     clp_s_option: &ClpSCompressionOption,
+    column_stream_min_table_size: Option<u64>,
     input: &ClpSInput,
     finisher: &ArchiveFinisher,
 ) -> anyhow::Result<Vec<NewArchive>> {
@@ -552,6 +554,7 @@ fn run_compression(
         clp_s_bin,
         archive_dir,
         clp_s_option,
+        column_stream_min_table_size,
         input,
         archive_callback,
     );
@@ -675,6 +678,7 @@ fn build_clp_s_args(
     archive_output_dir: &Path,
     input: &ClpSInput,
     clp_s_option: &ClpSCompressionOption,
+    column_stream_min_table_size: Option<u64>,
 ) -> Vec<OsString> {
     let mut args = vec![
         OsString::from("c"),
@@ -686,6 +690,10 @@ fn build_clp_s_args(
         OsString::from(clp_s_option.compression_level.to_string()),
         OsString::from("--single-file-archive"),
     ];
+    if let Some(size) = column_stream_min_table_size {
+        args.push(OsString::from("--column-stream-min-table-size"));
+        args.push(OsString::from(size.to_string()));
+    }
     match input {
         ClpSInput::FilesFrom(input_list) => {
             if matches!(input_list.auth, InputAuth::S3 { .. }) {
@@ -737,6 +745,7 @@ fn run_clp_s(
     clp_s_bin: &Path,
     archive_dir: &Path,
     clp_s_option: &ClpSCompressionOption,
+    column_stream_min_table_size: Option<u64>,
     input: &ClpSInput,
     mut on_archive: impl FnMut(NewArchive) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
@@ -745,7 +754,12 @@ fn run_clp_s(
         ClpSInput::Directory(_) => &[],
     };
     let mut child = Command::new(clp_s_bin)
-        .args(build_clp_s_args(archive_dir, input, clp_s_option))
+        .args(build_clp_s_args(
+            archive_dir,
+            input,
+            clp_s_option,
+            column_stream_min_table_size,
+        ))
         .envs(credential_env.iter().map(|(key, value)| (*key, value)))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1213,7 +1227,7 @@ mod tests {
                 ("AWS_SECRET_ACCESS_KEY", "test-secret-key".to_owned()),
             ]
         );
-        let args = build_clp_s_args(Path::new("/archives"), &clp_s_input, &BASE_OPTION);
+        let args = build_clp_s_args(Path::new("/archives"), &clp_s_input, &BASE_OPTION, None);
         assert!(
             args.windows(2)
                 .any(|pair| pair == [OsString::from("--auth"), OsString::from("s3")])
@@ -1257,6 +1271,7 @@ mod tests {
                     },
                 }),
                 &clp_s_option,
+                None,
             ),
             vec![
                 OsString::from("c"),
@@ -1278,6 +1293,23 @@ mod tests {
     }
 
     #[test]
+    fn build_clp_s_args_with_column_streams() {
+        let input = ClpSInput::Directory(PathBuf::from("/converted"));
+        let without = build_clp_s_args(Path::new("/archives"), &input, &BASE_OPTION, None);
+        for size in [0, 65_536] {
+            let mut args =
+                build_clp_s_args(Path::new("/archives"), &input, &BASE_OPTION, Some(size));
+            let index = args
+                .iter()
+                .position(|arg| arg == "--column-stream-min-table-size")
+                .expect("clp-s must get the option");
+            args.remove(index);
+            assert_eq!(args.remove(index), OsString::from(size.to_string()));
+            assert_eq!(args, without);
+        }
+    }
+
+    #[test]
     fn build_clp_s_args_structured_without_timestamp_key() {
         let clp_s_option = BASE_OPTION;
 
@@ -1291,6 +1323,7 @@ mod tests {
                     },
                 }),
                 &clp_s_option,
+                None,
             ),
             vec![
                 OsString::from("c"),
@@ -1378,7 +1411,7 @@ mod tests {
             panic!("structured compressor input should read the original list");
         };
         assert_eq!(input_list.auth.credential_env(), vec![]);
-        let args = build_clp_s_args(Path::new("/archives"), &clp_s_input, &BASE_OPTION);
+        let args = build_clp_s_args(Path::new("/archives"), &clp_s_input, &BASE_OPTION, None);
         assert!(!args.contains(&OsString::from("--auth")));
         assert!(args.ends_with(&[
             OsString::from("--files-from"),
@@ -1453,6 +1486,7 @@ mod tests {
                 timestamp_key: Some("ts".to_owned()),
                 ..BASE_OPTION
             },
+            None,
         );
         assert_eq!(
             args,
@@ -1552,6 +1586,7 @@ mod tests {
                 Path::new("/archives"),
                 &ClpSInput::Directory(PathBuf::from("/tmp/converted")),
                 &clp_s_option,
+                None,
             ),
             expected
         );

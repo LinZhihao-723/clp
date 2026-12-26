@@ -153,6 +153,72 @@ TEST_CASE("clp_velox-stats-counts", "[clp_velox][stats]") {
     REQUIRE((2 == outcome.stats.num_batches));
 }
 
+TEST_CASE("clp_velox-stats-table_bytes", "[clp_velox][stats]") {
+    // Two tables: one with 1000 rows and the columns t, x, y, f, s and the index of the event, one
+    // with 500 rows and without f.
+    std::vector<std::string> events;
+    for (int64_t i{0}; i < 1500; ++i) {
+        events.emplace_back(
+                fmt::format(
+                        R"({{"t":{},"x":{},"y":{},{}"s":"value{}"}})",
+                        1'679'456'094'000 + i,
+                        i % 100,
+                        (i * 7919) % 1009,
+                        i < 1000 ? fmt::format(R"("f":{}.5,)", i % 10) : "",
+                        i % 3
+                )
+        );
+    }
+    TestArchive const old_archive{
+            events,
+            {.timestamp_key = "t",
+             .column_stream_min_table_size = std::numeric_limits<size_t>::max()}
+    };
+    TestArchive const new_archive{
+            events,
+            {.timestamp_key = "t", .column_stream_min_table_size = 0}
+    };
+    auto const filter_rows_in_clp_s{GENERATE(false, true)};
+    CAPTURE(filter_rows_in_clp_s);
+    auto const check = [&](std::string const& kql,
+                           std::optional<int64_t> begin_millisecs,
+                           uint64_t num_bytes) {
+        CAPTURE(kql, begin_millisecs);
+        auto query{create_query(old_archive.get_path(), "x", ColumnType::Int64)};
+        query.kql = kql;
+        query.begin_millisecs = begin_millisecs;
+        query.filter_rows_in_clp_s = filter_rows_in_clp_s;
+        auto const old_outcome{run(query)};
+        query.location = new_archive.get_path();
+        auto const new_outcome{run(query)};
+        CAPTURE(old_outcome.message, new_outcome.message);
+        REQUIRE((CLP_VELOX_OK == old_outcome.status));
+        REQUIRE((CLP_VELOX_OK == new_outcome.status));
+        REQUIRE((old_outcome.values == new_outcome.values));
+        REQUIRE((0 < new_outcome.stats.num_rows_matched));
+        REQUIRE((old_outcome.stats.num_rows_matched == new_outcome.stats.num_rows_matched));
+        REQUIRE((num_bytes == new_outcome.stats.num_table_bytes_decompressed));
+        // The timestamp has 16 bytes per row, and every other column 8.
+        REQUIRE((1000 * 56 + 500 * 48 == old_outcome.stats.num_table_bytes_decompressed));
+        REQUIRE((0 < old_outcome.stats.num_table_bytes_read));
+        REQUIRE((0 < new_outcome.stats.num_table_bytes_read));
+    };
+    check("*", std::nullopt, 1500 * 8);
+    check("x > 10", std::nullopt, 1500 * 8);
+    check("y > 10", std::nullopt, 1500 * 16);
+    check("y > 10 OR f > 3.0", std::nullopt, 1000 * 24 + 500 * 16);
+    check("*", 1'679'456'094'500, 1500 * 24);
+    check("y > 10 AND x < 50", 1'679'456'094'500, 1500 * 32);
+
+    auto query{create_query(new_archive.get_path(), "x", ColumnType::Int64)};
+    query.columns.clear();
+    query.aggregates = {{.function = AggregateFunction::Count, .column_idx = std::nullopt}};
+    query.filter_rows_in_clp_s = filter_rows_in_clp_s;
+    auto const outcome{run(query)};
+    REQUIRE((std::vector<Value>{int64_t{1500}} == outcome.values));
+    REQUIRE((0 == outcome.stats.num_table_bytes_decompressed));
+}
+
 TEST_CASE("clp_velox-stats-timers", "[clp_velox][stats]") {
     // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): the test must be reproducible.
     std::mt19937_64 generator{5};
