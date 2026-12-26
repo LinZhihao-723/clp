@@ -87,3 +87,8 @@ zstd = "0.13.3"
 [workspace.metadata.yscope-linter]
 width = 100
 skip-tests = false
+
+[patch."https://github.com/y-scope/spider.git"]
+spider-client = { path = "../spider/components/spider-client" }
+spider-core = { path = "../spider/components/spider-core" }
+spider-tdl = { path = "../spider/components/spider-tdl" }

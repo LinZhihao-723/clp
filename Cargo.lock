@@ -4116,7 +4116,6 @@ dependencies = [
 [[package]]
 name = "spider-client"
 version = "0.1.0-dev"
-source = "git+https://github.com/y-scope/spider.git?rev=fc50d33a0d08eceae6e877a0b84f03702550a034#fc50d33a0d08eceae6e877a0b84f03702550a034"
 dependencies = [
  "spider-core",
  "spider-proto-rust",
@@ -4129,7 +4128,6 @@ dependencies = [
 [[package]]
 name = "spider-core"
 version = "0.1.0-dev"
-source = "git+https://github.com/y-scope/spider.git?rev=fc50d33a0d08eceae6e877a0b84f03702550a034#fc50d33a0d08eceae6e877a0b84f03702550a034"
 dependencies = [
  "non-empty-string",
  "rand 0.9.5",
@@ -4149,7 +4147,6 @@ dependencies = [
 [[package]]
 name = "spider-derive"
 version = "0.1.0-dev"
-source = "git+https://github.com/y-scope/spider.git?rev=fc50d33a0d08eceae6e877a0b84f03702550a034#fc50d33a0d08eceae6e877a0b84f03702550a034"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4159,7 +4156,6 @@ dependencies = [
 [[package]]
 name = "spider-proto-rust"
 version = "0.1.0-dev"
-source = "git+https://github.com/y-scope/spider.git?rev=fc50d33a0d08eceae6e877a0b84f03702550a034#fc50d33a0d08eceae6e877a0b84f03702550a034"
 dependencies = [
  "prost",
  "spider-core",
@@ -4174,7 +4170,6 @@ dependencies = [
 [[package]]
 name = "spider-tdl"
 version = "0.1.0-dev"
-source = "git+https://github.com/y-scope/spider.git?rev=fc50d33a0d08eceae6e877a0b84f03702550a034#fc50d33a0d08eceae6e877a0b84f03702550a034"
 dependencies = [
  "const-str",
  "rmp-serde",
@@ -4188,7 +4183,6 @@ dependencies = [
 [[package]]
 name = "spider-tdl-derive"
 version = "0.1.0-dev"
-source = "git+https://github.com/y-scope/spider.git?rev=fc50d33a0d08eceae6e877a0b84f03702550a034#fc50d33a0d08eceae6e877a0b84f03702550a034"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4198,7 +4192,6 @@ dependencies = [
 [[package]]
 name = "spider-utils"
 version = "0.1.0-dev"
-source = "git+https://github.com/y-scope/spider.git?rev=fc50d33a0d08eceae6e877a0b84f03702550a034#fc50d33a0d08eceae6e877a0b84f03702550a034"
 dependencies = [
  "non-empty-string",
  "rand 0.9.5",
