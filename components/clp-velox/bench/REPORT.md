@@ -307,6 +307,8 @@ clp-s c <output directory> --print-archive-stats --target-encoded-size 301989888
 - The IDs F3, F4 and F5 belonged to earlier queries with string filters and aren't used any more.
 - In our engine, each aggregate names the type of its field, here always BIGINT. Events without the field, or with a value of another type, count as NULL. `CLP_GET_BIGINT` in Presto has the same meaning.
 
+Each query below has the aggregates and the KQL that our engine gets, and the SQL exactly as it was sent to Presto in the measured runs.
+
 ### A1
 
 Lower bound of the whole path: every event matches and no column is read.
@@ -317,6 +319,8 @@ Lower bound of the whole path: every event matches and no column is read.
 | Our engine, KQL | `*` |
 | Expected values, in this order | 186287600 |
 | Matching events | 186,287,600 |
+
+Presto, SQL:
 
 ```sql
 SELECT COUNT(*) FROM clp.default.mongodb
@@ -333,6 +337,8 @@ One aggregate over a column that every event has: the most values that one aggre
 | Expected values, in this order | 97106390114479 |
 | Matching events | 186,287,600 |
 
+Presto, SQL:
+
 ```sql
 SELECT SUM(id) FROM clp.default.mongodb
 ```
@@ -347,6 +353,8 @@ All four functions over one column that 29 % of the events have. The other event
 | Our engine, KQL | `*` |
 | Expected values, in this order | 186287600, 54527795, 2432762592223816, 2, 87162169 |
 | Matching events | 186,287,600 |
+
+Presto, SQL:
 
 ```sql
 SELECT COUNT(*), COUNT(CLP_GET_BIGINT('attr.snapshotId')), SUM(CLP_GET_BIGINT('attr.snapshotId')), MIN(CLP_GET_BIGINT('attr.snapshotId')), MAX(CLP_GET_BIGINT('attr.snapshotId')) FROM clp.default.mongodb
@@ -363,6 +371,8 @@ One aggregate over a column that 5 % of the events have, with many zeros and sma
 | Expected values, in this order | 1519047 |
 | Matching events | 186,287,600 |
 
+Presto, SQL:
+
 ```sql
 SELECT SUM(CLP_GET_BIGINT('attr.durationMillis')) FROM clp.default.mongodb
 ```
@@ -377,6 +387,8 @@ Eight aggregates over four columns that 3 to 5 % of the events have: the cost of
 | Our engine, KQL | `*` |
 | Expected values, in this order | 9257993, 1519047, 7076, 5137347493, 38, 1993, 9257537, 10316377 |
 | Matching events | 186,287,600 |
+
+Presto, SQL:
 
 ```sql
 SELECT COUNT(CLP_GET_BIGINT('attr.durationMillis')), SUM(CLP_GET_BIGINT('attr.durationMillis')), MAX(CLP_GET_BIGINT('attr.durationMillis')), SUM(CLP_GET_BIGINT('attr.reslen')), MIN(CLP_GET_BIGINT('attr.reslen')), MAX(CLP_GET_BIGINT('attr.reslen')), MAX(CLP_GET_BIGINT('attr.opId')), SUM(CLP_GET_BIGINT('attr.flowControl.timeAcquiringMicros')) FROM clp.default.mongodb
@@ -393,6 +405,8 @@ A column that only 541 of 186 million events have. Values are above the 32-bit r
 | Expected values, in this order | 541, 573428237260, 0, 5839398004 |
 | Matching events | 186,287,600 |
 
+Presto, SQL:
+
 ```sql
 SELECT COUNT(CLP_GET_BIGINT('attr.data.dataSize')), SUM(CLP_GET_BIGINT('attr.data.dataSize')), MIN(CLP_GET_BIGINT('attr.data.dataSize')), MAX(CLP_GET_BIGINT('attr.data.dataSize')) FROM clp.default.mongodb
 ```
@@ -407,6 +421,8 @@ Filter on the existence of the aggregated column (0.02 % of the events), as in L
 | Our engine, KQL | `attr.tickets: *` |
 | Expected values, in this order | 38610994797076, 999999354, 1000000000 |
 | Matching events | 38,611 |
+
+Presto, SQL:
 
 ```sql
 SELECT SUM(CLP_GET_BIGINT('attr.tickets')), MIN(CLP_GET_BIGINT('attr.tickets')), MAX(CLP_GET_BIGINT('attr.tickets')) FROM clp.default.mongodb WHERE CLP_GET_BIGINT('attr.tickets') IS NOT NULL
@@ -425,6 +441,8 @@ Rows match, but none has the aggregated field: COUNT(*) is large, COUNT(x) is 0,
 | Expected values, in this order | 336293, 0, NULL |
 | Matching events | 336,293 |
 
+Presto, SQL:
+
 ```sql
 SELECT COUNT(*), COUNT(CLP_GET_BIGINT('attr.reslen')), SUM(CLP_GET_BIGINT('attr.reslen')) FROM clp.default.mongodb WHERE id = 22419
 ```
@@ -439,6 +457,8 @@ A filter with AND, OR and NOT over numeric fields that matches only a handful of
 | Our engine, KQL | `attr.durationMillis >= 100 AND (NOT attr.reslen: 45 OR attr.numYields > 0)` |
 | Expected values, in this order | 124, 57762, 7076, 110699 |
 | Matching events | 124 |
+
+Presto, SQL:
 
 ```sql
 SELECT COUNT(*), SUM(CLP_GET_BIGINT('attr.durationMillis')), MAX(CLP_GET_BIGINT('attr.durationMillis')), SUM(CLP_GET_BIGINT('attr.reslen')) FROM clp.default.mongodb WHERE CLP_GET_BIGINT('attr.durationMillis') >= 100 AND (CLP_GET_BIGINT('attr.reslen') != 45 OR CLP_GET_BIGINT('attr.numYields') > 0)
@@ -457,6 +477,8 @@ One comparison that matches 0.03 % of the events, with aggregates over another c
 | Expected values, in this order | 53053, 26251171814, 1679490001, 1679494730 |
 | Matching events | 53,053 |
 
+Presto, SQL:
+
 ```sql
 SELECT COUNT(*), SUM(CLP_GET_BIGINT('attr.message.ts_usec')), MIN(CLP_GET_BIGINT('attr.message.ts_sec')), MAX(CLP_GET_BIGINT('attr.message.ts_sec')) FROM clp.default.mongodb WHERE CLP_GET_BIGINT('attr.message.ts_sec') > 1679490000
 ```
@@ -471,6 +493,8 @@ A filter on a column that every event has, which keeps 62 % of the events: the c
 | Our engine, KQL | `id < 22414` |
 | Expected values, in this order | 116295170, 1216665993830823, 2, 87162169 |
 | Matching events | 116,295,170 |
+
+Presto, SQL:
 
 ```sql
 SELECT COUNT(*), SUM(CLP_GET_BIGINT('attr.snapshotId')), MIN(CLP_GET_BIGINT('attr.snapshotId')), MAX(CLP_GET_BIGINT('attr.snapshotId')) FROM clp.default.mongodb WHERE id < 22414
@@ -487,6 +511,8 @@ The filter reads the column that is aggregated and keeps about 1 % of its values
 | Expected values, in this order | 117198, 366425, 2, 7076 |
 | Matching events | 117,198 |
 
+Presto, SQL:
+
 ```sql
 SELECT COUNT(*), SUM(CLP_GET_BIGINT('attr.durationMillis')), MIN(CLP_GET_BIGINT('attr.durationMillis')), MAX(CLP_GET_BIGINT('attr.durationMillis')) FROM clp.default.mongodb WHERE CLP_GET_BIGINT('attr.durationMillis') >= 2
 ```
@@ -502,6 +528,8 @@ A time range of one hour without another filter. Archives outside of it should c
 | Our engine, time range | 1679461200000 to 1679464799999 ms, both included (2023-03-22 05:00:00.000 to 05:59:59.999 UTC) |
 | Expected values, in this order | 37041237, 72513751, 304 |
 | Matching events | 37,041,237 |
+
+Presto, SQL:
 
 ```sql
 SELECT COUNT(*), SUM(CLP_GET_BIGINT('attr.reslen')), MAX(CLP_GET_BIGINT('attr.reslen')) FROM clp.default.mongodb WHERE t."$date" BETWEEN TIMESTAMP '2023-03-22 05:00:00.000' AND TIMESTAMP '2023-03-22 05:59:59.999'
@@ -521,6 +549,8 @@ A narrow time range together with a filter on a value: few events match, so the 
 | Expected values, in this order | 72015, 72771, 249, 45, 45 |
 | Matching events | 72,015 |
 
+Presto, SQL:
+
 ```sql
 SELECT COUNT(*), SUM(CLP_GET_BIGINT('attr.durationMillis')), MAX(CLP_GET_BIGINT('attr.durationMillis')), MIN(CLP_GET_BIGINT('attr.reslen')), MAX(CLP_GET_BIGINT('attr.reslen')) FROM clp.default.mongodb WHERE CLP_GET_BIGINT('attr.durationMillis') >= 1 AND t."$date" BETWEEN TIMESTAMP '2023-03-22 06:00:00.000' AND TIMESTAMP '2023-03-22 06:09:59.999'
 ```
@@ -538,6 +568,8 @@ The column exists in every archive, but no value passes the filter: COUNT is 0, 
 | Expected values, in this order | 0, 0, NULL, NULL, NULL |
 | Matching events | 0 |
 
+Presto, SQL:
+
 ```sql
 SELECT COUNT(*), COUNT(CLP_GET_BIGINT('attr.durationMillis')), SUM(CLP_GET_BIGINT('attr.durationMillis')), MIN(CLP_GET_BIGINT('attr.durationMillis')), MAX(CLP_GET_BIGINT('attr.durationMillis')) FROM clp.default.mongodb WHERE CLP_GET_BIGINT('attr.durationMillis') > 1000000
 ```
@@ -552,6 +584,8 @@ A field that is an integer in 10,404,469 events and a string in 4, and a field w
 | Our engine, KQL | `*` |
 | Expected values, in this order | 10404469, 10404469, -5202241, -1 |
 | Matching events | 186,287,600 |
+
+Presto, SQL:
 
 ```sql
 SELECT COUNT(CLP_GET_BIGINT('attr.writeConcern.w')), SUM(CLP_GET_BIGINT('attr.writeConcern.w')), SUM(CLP_GET_BIGINT('attr.replOpTime.t')), MIN(CLP_GET_BIGINT('attr.replOpTime.t')) FROM clp.default.mongodb
