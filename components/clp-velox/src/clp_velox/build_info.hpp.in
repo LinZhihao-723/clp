@@ -1,0 +1,10 @@
+#ifndef CLP_VELOX_BUILD_INFO_HPP
+#define CLP_VELOX_BUILD_INFO_HPP
+
+#include <string_view>
+
+namespace clp_velox {
+constexpr std::string_view cBuildInfo{"clp @CLP_VELOX_CLP_REVISION@, velox @CLP_VELOX_VELOX_REVISION@"};
+}  // namespace clp_velox
+
+#endif  // CLP_VELOX_BUILD_INFO_HPP

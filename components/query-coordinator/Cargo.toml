@@ -8,6 +8,10 @@ name = "query_coordinator"
 path = "src/lib.rs"
 
 [[bin]]
+name = "clp-aggregate"
+path = "src/bin/clp_aggregate.rs"
+
+[[bin]]
 name = "query-coordinator"
 path = "src/bin/query_coordinator.rs"
 
@@ -19,16 +23,20 @@ clp-db = { workspace = true }
 clp-rust-utils = { workspace = true }
 const_format = { workspace = true }
 mongodb = { workspace = true }
+non-empty-string = { workspace = true }
 rmp-serde = { workspace = true }
+rustix = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 spider-client = { workspace = true }
 spider-core = { workspace = true }
 sqlx = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros", "signal"] }
+tokio = { workspace = true, features = ["macros", "signal", "sync"] }
 tokio-util = { workspace = true }
 tonic = { workspace = true }
 tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
-non-empty-string = { workspace = true }
 uuid = { workspace = true }

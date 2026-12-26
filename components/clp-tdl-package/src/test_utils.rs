@@ -1,16 +1,57 @@
-//! A stand-in for the results cache, for tests.
+//! Stand-ins for the results cache and for the library that aggregates with Velox, for tests.
 
 use std::collections::HashMap;
 use std::io::Read;
 use std::io::Write;
 use std::net::TcpListener;
 use std::net::TcpStream;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
 use std::sync::Arc;
 
 use clp_rust_utils::clp_config::package::config::ResultsCache;
 use clp_rust_utils::job_config::QueryJobId;
 use mongodb::bson::Document;
 use mongodb::bson::doc;
+
+/// Builds a stand-in for the library that aggregates archives with Velox in `directory`.
+///
+/// # Returns
+///
+/// The path of the library on success.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`anyhow::Error`] if the compiler fails.
+///
+/// ## Forwarded from calls
+///
+/// * [`Command::status`]'s errors.
+pub fn build_velox_stub(directory: &Path, name: &str, flags: &[&str]) -> anyhow::Result<PathBuf> {
+    let component = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let path = directory.join(format!("lib{name}.so"));
+    let status = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-shared",
+            "-fPIC",
+        ])
+        .args(flags)
+        .arg("-I")
+        .arg(component.join("../clp-velox/include"))
+        .arg("-o")
+        .arg(&path)
+        .arg(component.join("tests/velox_stub.c"))
+        .status()?;
+    anyhow::ensure!(status.success(), "failed to compile the stand-in: {status}");
+    Ok(path)
+}
 
 /// Starts a stand-in for a results cache that holds hits with the given timestamps for each query
 /// job. It can only answer queries for a search's progress, of which it evaluates only the

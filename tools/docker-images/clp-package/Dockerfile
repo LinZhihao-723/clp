@@ -42,6 +42,7 @@ COPY --link --chown=${UID} ./build/nodejs/bin/node bin/node
 COPY --link --chown=${UID} ./build/python-libs/ lib/python3/site-packages/
 COPY --link --chown=${UID} ./build/rust-targets/release/api_server bin/
 COPY --link --chown=${UID} ./build/rust-targets/release/archive-manager bin/
+COPY --link --chown=${UID} ./build/rust-targets/release/clp-aggregate bin/
 COPY --link --chown=${UID} ./build/rust-targets/release/clp-search bin/
 COPY --link --chown=${UID} ./build/rust-targets/release/compression-coordinator bin/
 COPY --link --chown=${UID} ./build/rust-targets/release/dataset-manager bin/

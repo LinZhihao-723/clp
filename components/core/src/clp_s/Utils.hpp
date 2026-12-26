@@ -222,6 +222,8 @@ public:
 
     size_t size() const { return m_size; }
 
+    [[nodiscard]] auto data() const -> char const* { return m_begin; }
+
     T operator[](size_t i) const {
         T tmp;
         std::memcpy(&tmp, m_begin + i * sizeof(T), sizeof(T));

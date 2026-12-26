@@ -1,0 +1,9 @@
+{
+  global:
+    clp_velox_abi_version;
+    clp_velox_build_info;
+    clp_velox_init;
+    clp_velox_aggregate_archive;
+  local:
+    *;
+};

@@ -80,6 +80,7 @@ pub struct SpiderTaskExecutorConfig {
     pub tmp_directory: String,
     pub database: Database,
     pub results_cache: ResultsCache,
+    pub velox_aggregation: VeloxAggregation,
 }
 
 impl SpiderTaskExecutorConfig {
@@ -141,8 +142,22 @@ impl Default for SpiderTaskExecutorConfig {
             archive_output: ArchiveOutput::default(),
             stream_output: StreamOutput::default(),
             tmp_directory: "var/tmp".to_owned(),
+            velox_aggregation: VeloxAggregation::default(),
         }
     }
+}
+
+/// Mirror of `clp_py_utils.clp_config.VeloxAggregation`.
+///
+/// # NOTE
+///
+/// * The default values must be kept in sync with the Python definition.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct VeloxAggregation {
+    /// The free memory that a task executor may keep for the next archive, in bytes. 0 leaves the
+    /// allocator unchanged.
+    pub max_free_memory: u64,
 }
 
 /// Database names for CLP components.
@@ -836,6 +851,30 @@ mod tests {
     use super::StreamOutput;
     use super::StreamOutputStorage;
     use crate::dataset::DatasetName;
+
+    #[test]
+    fn max_free_memory_is_a_number_of_bytes() -> anyhow::Result<()> {
+        let parse = |value: &str| {
+            yaml_serde::from_str::<SpiderTaskExecutorConfig>(&format!(
+                "velox_aggregation: {{{value}}}"
+            ))
+            .map(|config| config.velox_aggregation)
+        };
+        assert_eq!(parse("")?.max_free_memory, 0);
+        assert_eq!(parse("max_free_memory: 0")?.max_free_memory, 0);
+        assert_eq!(
+            parse("max_free_memory: 1048576")?.max_free_memory,
+            1_048_576
+        );
+        for invalid in [
+            "max_free_memory: -1",
+            "max_free_memory: 64MB",
+            "max_memory: 1",
+        ] {
+            parse(invalid).expect_err("the value is invalid");
+        }
+        Ok(())
+    }
 
     #[test]
     fn package_defaults_to_clp_s_storage_engine() {

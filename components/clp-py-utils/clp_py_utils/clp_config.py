@@ -1038,6 +1038,12 @@ class Telemetry(BaseModel):
     endpoint: str = "https://telemetry.yscope.io"
 
 
+class VeloxAggregation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    max_free_memory: Annotated[int, Field(ge=0, lt=2**31)] = 0
+
+
 class ClpConfig(BaseModel):
     container_image_ref: NonEmptyStr | None = None
 
@@ -1059,6 +1065,7 @@ class ClpConfig(BaseModel):
     spider: Spider = Spider()
     compression_coordinator: CompressionCoordinator = CompressionCoordinator()
     query_coordinator: QueryCoordinator = QueryCoordinator()
+    velox_aggregation: VeloxAggregation = VeloxAggregation()
     credentials_file_path: SerializablePath = CLP_DEFAULT_CREDENTIALS_FILE_PATH
 
     mcp_server: McpServer | None = None

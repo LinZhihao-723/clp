@@ -4,6 +4,7 @@ set: ["u", "pipefail"]
 shopt: ["globstar"]
 
 includes:
+  clp-velox: "taskfiles/clp-velox.yaml"
   codegen: "taskfiles/codegen.yaml"
   compose: "taskfiles/deployment/compose.yaml"
   deps: "taskfiles/deps/main.yaml"

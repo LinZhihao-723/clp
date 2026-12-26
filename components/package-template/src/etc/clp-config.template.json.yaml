@@ -105,6 +105,12 @@ telemetry:
 ##  # `top_n_hit_aggregators` is "nth_largest". Must be between 1 and 64.
 ##  top_n_max_hit_ranges: 8
 #
+#velox_aggregation:
+#  # Free memory that each worker may keep for the next archive that it aggregates, in bytes. It can
+#  # make aggregations that read all tables faster, and others slower. 0 leaves the memory allocator
+#  # unchanged.
+#  max_free_memory: 0
+#
 #results_cache:
 #  host: "localhost"
 #  port: 27017

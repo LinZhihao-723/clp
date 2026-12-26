@@ -4,6 +4,7 @@ pub mod common;
 mod task;
 #[cfg(test)]
 mod test_utils;
+mod velox;
 
 use spider_tdl::TdlError;
 
@@ -39,6 +40,14 @@ spider_tdl::register_tdl_package! {
         task::query::clp_s_top_n_search_with_cutoff_task,
         task::query::clp_s_top_n_search_with_hit_ranges_task,
         task::query::count_timeline_task,
+        task::query::aggregation::clp_s_aggregate_1_task,
+        task::query::aggregation::clp_s_aggregate_2_task,
+        task::query::aggregation::clp_s_aggregate_3_task,
+        task::query::aggregation::clp_s_aggregate_4_task,
+        task::query::aggregation::clp_s_aggregate_5_task,
+        task::query::aggregation::clp_s_aggregate_6_task,
+        task::query::aggregation::clp_s_aggregate_7_task,
+        task::query::aggregation::clp_s_aggregate_8_task,
         task::query::clp_s_extract_json_task,
         task::query::commit_timeline_task,
         task::query::launch_top_n_query_subtrees_task,

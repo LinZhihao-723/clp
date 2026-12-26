@@ -20,6 +20,7 @@ use spider_tdl::task;
 
 use crate::task::utils::into_tdl_error;
 
+pub mod aggregation;
 mod archive_input;
 mod commit;
 mod extract;

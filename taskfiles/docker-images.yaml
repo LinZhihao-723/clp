@@ -15,3 +15,15 @@ tasks:
       - ":core"
     cmds:
       - "./build.sh"
+
+  # Adds the Velox library to an existing Spider worker image.
+  #
+  # @param {string} BASE_IMAGE The `clp-spider-worker` image to extend.
+  spider-worker-velox:
+    dir: "{{.ROOT_DIR}}/tools/docker-images/clp-spider-worker-velox"
+    requires:
+      vars: ["BASE_IMAGE"]
+    deps:
+      - ":clp-velox:build"
+    cmds:
+      - "./build.sh '{{.BASE_IMAGE}}'"

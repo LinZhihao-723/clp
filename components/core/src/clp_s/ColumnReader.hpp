@@ -115,6 +115,12 @@ public:
     auto extract_string_value_into_buffer(uint64_t cur_message, std::string& buffer)
             -> void override;
 
+    // Methods
+    /**
+     * @return The column's values, valid as long as the table that they were loaded from.
+     */
+    [[nodiscard]] auto get_values() const -> UnalignedMemSpan<int64_t> { return m_values; }
+
 private:
     UnalignedMemSpan<int64_t> m_values;
 };
@@ -165,6 +171,12 @@ public:
     auto extract_string_value_into_buffer(uint64_t cur_message, std::string& buffer)
             -> void override;
 
+    // Methods
+    /**
+     * @return The column's values, valid as long as the table that they were loaded from.
+     */
+    [[nodiscard]] auto get_values() const -> UnalignedMemSpan<double> { return m_values; }
+
 private:
     UnalignedMemSpan<double> m_values;
 };
@@ -191,6 +203,12 @@ public:
      */
     auto extract_string_value_into_buffer(uint64_t cur_message, std::string& buffer)
             -> void override;
+
+    // Methods
+    /**
+     * @return The column's values, valid as long as the table that they were loaded from.
+     */
+    [[nodiscard]] auto get_values() const -> UnalignedMemSpan<double> { return m_values; }
 
 private:
     UnalignedMemSpan<double> m_values;
@@ -238,6 +256,12 @@ public:
 
     auto extract_string_value_into_buffer(uint64_t cur_message, std::string& buffer)
             -> void override;
+
+    // Methods
+    /**
+     * @return The column's values, valid as long as the table that they were loaded from.
+     */
+    [[nodiscard]] auto get_values() const -> UnalignedMemSpan<uint8_t> { return m_values; }
 
 private:
     UnalignedMemSpan<uint8_t> m_values;
