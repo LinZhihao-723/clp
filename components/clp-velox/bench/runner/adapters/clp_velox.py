@@ -81,9 +81,9 @@ class ClpVeloxAdapter(Adapter):
                 break
             time.sleep(1)
         self.check_workers()
-        self._open_client()
+        self.connect()
 
-    def _open_client(self) -> None:
+    def connect(self) -> None:
         self.client_log = (self.state / "client.log").open("a")
         self.client = subprocess.Popen(
             ["docker", "exec", "-i", self.services["query-coordinator"][0], "/opt/clp/bin/clp-aggregate", "--config",
@@ -92,6 +92,11 @@ class ClpVeloxAdapter(Adapter):
         line = self.client.stdout.readline()
         if not line or json.loads(line)["status"] != "ready":
             raise EngineError(f"the client isn't ready: {line!r}")
+
+    def disconnect(self) -> None:
+        self.client.stdin.close()
+        self.client.wait(timeout=30)
+        self.client_log.close()
 
     @staticmethod
     def _log(container: str, tail: int | str = "all") -> str:
@@ -176,9 +181,9 @@ class ClpVeloxAdapter(Adapter):
     def collect(self, query, answer: Answer, clock: dict) -> None:
         details = answer.details
         job_id, num_archives = details["spider_job_id"], details["num_archives"]
-        # Storage logs a line for each poll of the client.
-        tail = 20 * num_archives + 2000
-        storage_tail = tail + int(3000 * (answer.engine_seconds + 1))
+        # Storage logs a line for each poll of a client.
+        tail = (20 * num_archives + 2000) * self.num_clients
+        storage_tail = tail + int(3000 * self.num_clients * (answer.engine_seconds + 1))
         workers = self.services["spider-worker"]
         targets = [(c, tail) for c in workers] + [(self.services["spider-storage"][0], storage_tail)]
         for attempt in range(100):
@@ -217,6 +222,7 @@ class ClpVeloxAdapter(Adapter):
         if len(limits) != 1 or (wanted and limits != {int(wanted)}):
             raise EngineError(f"job {job_id}: the workers use max_free_memory {limits}, wanted {wanted or 'the default'}")
         details["max_free_memory"] = limits.pop()
+        details["job_started_second_of_day"] = job_started  # by the wall clock, as in the logs
 
         rate = clock["realtime_per_raw"]
         for task in complete:
@@ -266,8 +272,6 @@ class ClpVeloxAdapter(Adapter):
 
     def stop(self) -> None:
         if getattr(self, "client", None):
-            self.client.stdin.close()
-            self.client.wait(timeout=30)
-            self.client_log.close()
+            self.disconnect()
         if getattr(self, "deployment", None) and self.deployment.exists():
             print(run_script(BENCH / "integration/teardown.sh", str(self.state)), end="", flush=True)

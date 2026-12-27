@@ -4,6 +4,9 @@
 Starts the engine, runs a warm-up round, the cold rounds (archives dropped from the page cache before every run), the
 warm-up rounds of the hot scenario and its measured rounds, checks every value of every run, and stops the engine.
 Stops at the first wrong value or error. Start it through session.sh, which sets the environment.
+
+With --clients N, N clients submit each query at the same moment, in hot rounds only. A line then has the average of
+their times as "seconds", and each client's own under "clients".
 """
 
 import argparse
@@ -26,6 +29,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from adapters import ADAPTERS  # noqa: E402
 from adapters.base import BENCH, EngineError, Resources, cgroup_of, load_queries  # noqa: E402
+from clients import Clients, CpuLoad  # noqa: E402
 
 PAGE = mmap.PAGESIZE
 CLOCKS = {"raw": time.CLOCK_MONOTONIC_RAW, "monotonic": time.CLOCK_MONOTONIC, "realtime": time.CLOCK_REALTIME}
@@ -195,6 +199,8 @@ class WorkerCgroups:
         """The increase since the start: the CPU time of each worker, the sum over all workers for the rest."""
         if not self.paths:
             return None
+        if lost := sum(not p.exists() for p in self.paths):
+            return {"lost_workers": lost}
         change = [{k: v - b[k] for k, v in self._read(p).items()} for p, b in zip(self.paths, self.before)]
         peaks = [int((p / "memory.peak").read_text()) for p in self.paths]
         return {"cpu_ms": [round(c["cpu_us"] / 1e3, 1) for c in change],
@@ -224,6 +230,81 @@ def machine() -> dict:
             "virtualization": "wsl2" if "microsoft" in release.lower() else None}
 
 
+def run_one(adapter, query, variant: str, args, line: dict, longest: dict) -> tuple[str, str | None]:
+    """Runs the query once and adds the results to `line`. Returns the verdict and the error."""
+    verdict, error, answer = "ok", None, None
+    processes = adapter.processes()
+    cgroups = WorkerCgroups(processes["workers"])
+    memory = MemorySampler(processes)
+    begin = now()
+    try:
+        answer = adapter.run(query, variant, args.timeout)
+    except (EngineError, OSError, subprocess.SubprocessError) as e:
+        verdict, error = "ERROR", str(e)
+    end = now()
+    line["memory_bytes"] = memory.stop()
+    line["worker_cgroups"] = cgroups.stop()
+    took = {k: end[k] - begin[k] for k in end}
+    rates = {f"{k}_per_raw": took[k] / took["raw"] for k in ("monotonic", "realtime")}
+    line["seconds"] = took["raw"]
+    longest[query.id, variant] = max(took["raw"], longest.get((query.id, variant), 0))
+    line["monotonic_per_raw"] = rates["monotonic_per_raw"]
+    line["realtime_per_raw"] = rates["realtime_per_raw"]
+    if answer:
+        try:
+            adapter.collect(query, answer, rates | {"seconds": took["raw"]})
+        except EngineError as e:
+            verdict, error = "ERROR", str(e)
+        wrong = difference(adapter.expected(query, variant), answer.values)
+        if not wrong and answer.matched_events not in (None, query.matched_events):
+            wrong = f"{answer.matched_events} matched events, expected {query.matched_events}"
+        if wrong:
+            verdict, error = "MISMATCH", wrong
+    line |= {"engine_seconds": answer and answer.engine_seconds, "values": answer and answer.values,
+             "matched_events": answer and answer.matched_events, "verdict": verdict, "error": error,
+             "details": answer.details if answer else {}}
+    return verdict, error
+
+
+def run_clients(clients: Clients, adapter, query, variant: str, args, line: dict, longest: dict) -> tuple[str, str | None]:
+    """Runs the query with all clients at once and adds the results to `line`. Returns the verdict and the error."""
+    processes = adapter.processes()
+    cgroups, memory, load = WorkerCgroups(processes["workers"]), MemorySampler(processes), CpuLoad(cpu_list(args.control_cpus))
+    begin = now()
+    runs = clients.run(query, variant, args.timeout)
+    end = now()
+    line["control_cpu_load"] = load.stop()
+    line["memory_bytes"] = memory.stop()
+    line["worker_cgroups"] = cgroups.stop()
+    took = {k: end[k] - begin[k] for k in end}
+    rates = {f"{k}_per_raw": took[k] / took["raw"] for k in ("monotonic", "realtime")}
+    longest[query.id, variant] = max(took["raw"], longest.get((query.id, variant), 0))
+    problems, out = [], []
+    for number, run in enumerate(runs):
+        answer, error = run.answer, run.error
+        if answer:
+            try:
+                adapter.collect(query, answer, rates | {"seconds": run.seconds})
+            except EngineError as e:
+                error = str(e)
+            wrong = difference(adapter.expected(query, variant), answer.values)
+            if not wrong and answer.matched_events not in (None, query.matched_events):
+                wrong = f"{answer.matched_events} matched events, expected {query.matched_events}"
+            error = error or (wrong and f"MISMATCH: {wrong}")
+        if error:
+            problems.append(f"client {number}: {error}")
+        out.append({"seconds": run.seconds, "start_lag_seconds": run.start_lag_seconds,
+                    "engine_seconds": answer and answer.engine_seconds, "values": answer and answer.values,
+                    "matched_events": answer and answer.matched_events, "error": error,
+                    "details": answer.details if answer else {}})
+    seconds = [r.seconds for r in runs]
+    verdict = "ok" if not problems else "MISMATCH" if any("MISMATCH" in p for p in problems) else "ERROR"
+    line |= rates | {"seconds": math.fsum(seconds) / len(seconds), "fastest_seconds": min(seconds),
+                     "all_done_seconds": max(seconds), "clients": out, "verdict": verdict,
+                     "error": "; ".join(problems) or None}
+    return verdict, line["error"]
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--engine", choices=ADAPTERS, default="clp-velox")
@@ -235,6 +316,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cold", type=int, default=3, help="measured cold rounds")
     parser.add_argument("--warm-up", type=int, default=3, help="rounds before the hot ones")
     parser.add_argument("--hot", type=int, default=5, help="measured hot rounds")
+    parser.add_argument("--clients", type=int, default=1, help="more than 1: so many submit the same query at once, hot only")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--timeout", type=float, default=600)
     parser.add_argument("--queries-file", type=Path, default=BENCH / "queries.json")
@@ -246,6 +328,8 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    if args.clients > 1:
+        args.cold = 0
     if args.output.exists() or args.state.exists():
         raise SystemExit(f"{args.output} or {args.state} exists")
     module, name = ADAPTERS[args.engine]
@@ -269,7 +353,7 @@ def main() -> int:
     plan = [("cold", "warm-up", 0)] if args.cold else []
     plan += [("cold", "measured", r) for r in range(args.cold)]
     plan += [("hot", "warm-up", r) for r in range(args.warm_up)] + [("hot", "measured", r) for r in range(args.hot)]
-    code = 0
+    code, clients = 0, None
     clock_steps, longest = ClockSteps(), {}
     session_begin = now()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # so that the engine is stopped
@@ -277,13 +361,21 @@ def main() -> int:
         adapter.start(resources, args.state.resolve())
         registered = adapter.check_workers()
         files = adapter.cached_files()
+        if args.clients > 1:
+            adapter.num_clients = args.clients
+            clients = Clients(adapter, args.clients)
         header = {
             "format": 1, "session": session,
             "engine": {"name": adapter.name, "adapter": Path(sys.modules[module].__file__).name,
                        "tested": adapter.tested, **adapter.describe()},
             "machine": machine(), "resources": resources.to_json() | {"registered_workers": registered},
+            "num_clients": args.clients,
             "dataset": {"name": os.environ["DATASET"], "checksums_sha256": checksums, "archives": 0}}
-        header["dataset"]["archives"] = len(list((Path(os.environ["ARCHIVES"]) / "archives" / os.environ["DATASET"]).iterdir()))
+        archives = Path(os.environ["ARCHIVES"]) / "archives" / os.environ["DATASET"]
+        header["dataset"]["archives"] = len(list(archives.iterdir()))
+        header["dataset"]["archive_format"] = subprocess.run(
+            [sys.executable, "-I", str(BENCH / "dataset/archive_version.py"), str(archives)], capture_output=True, text=True,
+            check=True).stdout.strip()
         print(f"{adapter.name} is ready: {registered} workers registered, load {os.getloadavg()[0]:.2f}", flush=True)
         with args.output.open("x") as output:
             for number, (scenario, phase, round_index) in enumerate(plan):
@@ -305,37 +397,10 @@ def main() -> int:
                             "phase": phase, "round": round_index, "position": position, "seed": args.seed,
                             "cached_share": round(cached_share(files), 4),
                             "waited_for_clock_step_seconds": round(waited, 3)}
-                        verdict, error, answer = "ok", None, None
-                        processes = adapter.processes()
-                        cgroups = WorkerCgroups(processes["workers"])
-                        memory = MemorySampler(processes)
-                        begin = now()
-                        try:
-                            answer = adapter.run(query, variant, args.timeout)
-                        except (EngineError, OSError, subprocess.SubprocessError) as e:
-                            verdict, error = "ERROR", str(e)
-                        end = now()
-                        line["memory_bytes"] = memory.stop()
-                        line["worker_cgroups"] = cgroups.stop()
-                        took = {k: end[k] - begin[k] for k in end}
-                        rates = {f"{k}_per_raw": took[k] / took["raw"] for k in ("monotonic", "realtime")}
-                        line["seconds"] = took["raw"]
-                        longest[query.id, variant] = max(took["raw"], longest.get((query.id, variant), 0))
-                        line["monotonic_per_raw"] = rates["monotonic_per_raw"]
-                        line["realtime_per_raw"] = rates["realtime_per_raw"]
-                        if answer:
-                            try:
-                                adapter.collect(query, answer, rates | {"seconds": took["raw"]})
-                            except EngineError as e:
-                                verdict, error = "ERROR", str(e)
-                            wrong = difference(adapter.expected(query, variant), answer.values)
-                            if not wrong and answer.matched_events not in (None, query.matched_events):
-                                wrong = f"{answer.matched_events} matched events, expected {query.matched_events}"
-                            if wrong:
-                                verdict, error = "MISMATCH", wrong
-                        line |= {"engine_seconds": answer and answer.engine_seconds, "values": answer and answer.values,
-                                 "matched_events": answer and answer.matched_events, "verdict": verdict, "error": error,
-                                 "details": answer.details if answer else {}}
+                        if clients:
+                            verdict, error = run_clients(clients, adapter, query, variant, args, line, longest)
+                        else:
+                            verdict, error = run_one(adapter, query, variant, args, line, longest)
                         output.write(json.dumps(line) + "\n")
                         output.flush()
                         if verdict != "ok":
@@ -348,6 +413,8 @@ def main() -> int:
         print(f"FAILED: {e}", flush=True)
         code = 1
     finally:
+        if clients:
+            clients.stop()
         adapter.stop()
         end = now()
         print(f"session of {end['raw'] - session_begin['raw']:.0f} s, CLOCK_MONOTONIC / CLOCK_MONOTONIC_RAW:"

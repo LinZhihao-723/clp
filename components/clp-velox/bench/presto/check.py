@@ -47,10 +47,13 @@ def details(info: dict) -> dict:
     stats = info["queryStats"]
     out = {
         k: millis(str(stats[k]))
-        for k in ("elapsedTime", "queuedTime", "totalPlanningTime", "executionTime", "totalCpuTime", "totalScheduledTime")
+        for k in ("elapsedTime", "queuedTime", "dispatchingTime", "semanticAnalyzingTime", "totalPlanningTime", "executionTime",
+                  "totalCpuTime", "totalScheduledTime")
         if k in stats
     }
     out = {f"{k}_ms": v for k, v in out.items()}
+    if scheduler := stats.get("runtimeStats", {}).get("createSchedulerTimeNanos"):
+        out["createSchedulerTime_ms"] = round(scheduler["sum"] / 1e6, 3)
     stage = scan_stage(info)
     if stage:
         run = stage["latestAttemptExecutionInfo"]

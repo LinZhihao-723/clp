@@ -50,6 +50,7 @@ class Adapter:
     name = ""
     tested = False
     variants = ["default"]  # e.g. the two row filters. The runner alternates them
+    num_clients = 1  # how many clients run at once
 
     def start(self, resources: Resources, state: Path) -> None:
         """Returns when a query can run. `state` is a new directory for everything that the engine writes."""
@@ -84,6 +85,13 @@ class Adapter:
     def run(self, query: Query, variant: str, timeout: float) -> Answer:
         """Submits the query and returns once all values are read. The runner takes the time around it. No retries."""
         raise NotImplementedError
+
+    def connect(self) -> None:
+        """Opens a connection of its own for `run`, in a process that was forked from the one that started the engine."""
+        raise NotImplementedError
+
+    def disconnect(self) -> None:
+        """Closes the connection of `connect`."""
 
     def collect(self, query: Query, answer: Answer, clock: dict) -> None:
         """Adds details after the time was taken, e.g. from logs. `clock` has "realtime_per_raw" of the run."""

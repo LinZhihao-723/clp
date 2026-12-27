@@ -32,6 +32,14 @@ class PrestoAdapter(Adapter):
         self.started_at = self._started_at()
         self.client = Client(DEFAULT_URL)
 
+    def connect(self) -> None:
+        from client import DEFAULT_URL, Client
+        self.client = Client(DEFAULT_URL)
+        self.client.active_workers()
+
+    def disconnect(self) -> None:
+        self.client.close()
+
     def _cluster(self, command: str) -> str:
         done = subprocess.run([str(PRESTO / "cluster.sh"), command], capture_output=True, text=True, env=self.environment)
         if done.returncode:
