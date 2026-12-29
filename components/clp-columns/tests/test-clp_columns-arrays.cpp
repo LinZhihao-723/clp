@@ -25,6 +25,7 @@
 
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <fmt/format.h>
 
 #include <clp_columns/clp_columns.h>
@@ -519,6 +520,112 @@ TEST_CASE("clp_columns-tables-counted", "[clp_columns]") {
     REQUIRE((0 < stats.open_nanos));
     REQUIRE((0 < stats.table_nanos));
     REQUIRE((0 < stats.column_nanos));
+}
+
+TEST_CASE("clp_columns-string_keys", "[clp_columns]") {
+    using std::string_literals::operator""s;
+    auto const single_file = GENERATE(true, false);
+    // The JSON of a value, and the text of its key unless the value isn't a string.
+    std::vector<std::pair<std::string, std::optional<std::string>>> const values{
+            {R"("")", ""},
+            {R"(" ")", " "},
+            {R"("word")", "word"},
+            {R"("123")", "123"},
+            {R"("-0.50")", "-0.50"},
+            {R"("no variables here")", "no variables here"},
+            {R"("took 12 ms")", "took 12 ms"},
+            {R"("took 13 ms")", "took 13 ms"},
+            {R"("took 012 ms")", "took 012 ms"},
+            {R"("took 1.50 ms by user7")", "took 1.50 ms by user7"},
+            {R"("took 1.5 ms by user7")", "took 1.5 ms by user7"},
+            {R"("a \\ b \\\\ c")", R"(a \ b \\ c)"},
+            {R"("a\u0011 b\u0012 c\u0013 5")", "a\x11 b\x12 c\x13 5"},
+            {R"("zero\u0000byte")", "zero\0byte"s},
+            {R"("zero \u0000 byte")", "zero \0 byte"s},
+            {R"("zero \u0000 byte 7")", "zero \0 byte 7"s},
+            {R"("\u00e4\ud83d\ude00 \u20ac 3")", "\u00e4\U0001F600 \u20ac 3"},
+            {"null", std::nullopt},
+            {"12", std::nullopt},
+            {"1.5", std::nullopt},
+            {"true", std::nullopt},
+            {R"({"k":"nested"})", std::nullopt},
+            {R"(["array"])", std::nullopt},
+            {"", std::nullopt}
+    };
+    std::vector<std::string> events;
+    std::vector<std::optional<std::string>> expected;
+    std::mt19937_64 random{7};
+    for (size_t i{0}; i < 5000; ++i) {
+        auto const& [json, text]{values[random() % values.size()]};
+        auto const other{0 == random() % 2 ? R"(,"other":"x")" : ""};
+        events.push_back(
+                json.empty() ? fmt::format(R"({{"i":{}{}}})", i, other)
+                             : fmt::format(R"({{"i":{},"k":{}{}}})", i, json, other)
+        );
+        expected.push_back(text);
+    }
+    TestArchive const archive{events, {.single_file = single_file}};
+
+    for (auto const* kql : {"*", "k: *", "i >= 2500"}) {
+        CAPTURE(kql);
+        Reader reader;
+        REQUIRE(
+                (CLP_COLUMNS_OK
+                 == open(reader,
+                         {archive.get_path(),
+                          kql,
+                          {{"k", CLP_COLUMNS_COLUMN_STRING_KEY}, {"i", CLP_COLUMNS_COLUMN_INT64}}})
+                            .code)
+        );
+        CHECK((CLP_COLUMNS_COLUMN_STRING_KEY == reader.get_layout().column_types[0]));
+        std::map<int64_t, std::vector<int64_t>> id_to_rows;
+        std::set<int64_t> rows_without_key;
+        while (true) {
+            REQUIRE((CLP_COLUMNS_OK == reader.next(100).code));
+            if (0 == reader.get_batch().num_rows) {
+                break;
+            }
+            for (size_t row{0}; row < reader.get_batch().num_rows; ++row) {
+                auto const i{reader.get_values<int64_t>(1)[row]};
+                if (reader.has_column(0)) {
+                    id_to_rows[reader.get_values<int64_t>(0)[row]].push_back(i);
+                } else {
+                    rows_without_key.insert(i);
+                }
+            }
+        }
+        std::vector<int64_t> ids;
+        for (auto const& [id, rows] : id_to_rows) {
+            ids.push_back(id);
+        }
+        std::vector<std::string> texts;
+        auto const status{reader.get_key_texts(ids, texts)};
+        CAPTURE(status.message);
+        REQUIRE((CLP_COLUMNS_OK == status.code));
+        CHECK((17 == ids.size()));
+        CHECK((ids.size() == std::set<std::string>(texts.begin(), texts.end()).size()));
+        size_t num_wrong{0};
+        for (size_t i{0}; i < ids.size(); ++i) {
+            for (auto const row : id_to_rows[ids[i]]) {
+                num_wrong += expected[row] == texts[i] ? 0 : 1;
+            }
+        }
+        for (auto const row : rows_without_key) {
+            num_wrong += expected[row].has_value() ? 1 : 0;
+        }
+        CHECK((0 == num_wrong));
+
+        for (auto const id :
+             {int64_t{1'000'000},
+              (int64_t{1} << 62) | 1'000'000,
+              std::numeric_limits<int64_t>::min() | 1'000'000,
+              int64_t{-1}})
+        {
+            CAPTURE(id);
+            CHECK((CLP_COLUMNS_ARCHIVE_READ == reader.get_key_texts({&id, 1}, texts).code));
+        }
+        CHECK((CLP_COLUMNS_OK == reader.get_key_texts({}, texts).code));
+    }
 }
 
 TEST_CASE("clp_columns-errors-arguments", "[clp_columns][errors]") {

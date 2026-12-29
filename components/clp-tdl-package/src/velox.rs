@@ -550,6 +550,21 @@ impl RawColumn<'_> {
     }
 }
 
+impl<'request> RawColumn<'request> {
+    /// Factory function.
+    ///
+    /// # Returns
+    ///
+    /// The column at `path` with a type that is a constant of the interface.
+    pub fn new(path: &'request str, column_type: i32) -> Self {
+        Self {
+            path: RawString::from(path),
+            column_type,
+            reserved: 0,
+        }
+    }
+}
+
 impl<'request> From<&'request AggregateColumn> for RawColumn<'request> {
     fn from(column: &'request AggregateColumn) -> Self {
         Self {

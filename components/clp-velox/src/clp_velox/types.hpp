@@ -17,7 +17,9 @@ enum class ColumnType : uint8_t {
     Timestamp = CLP_VELOX_COLUMN_TIMESTAMP,
     // Only for row filters
     Boolean,
-    ConditionIdx
+    ConditionIdx,
+    // Only for `clp-columns`
+    StringKey
 };
 
 enum class AggregateFunction : uint8_t {

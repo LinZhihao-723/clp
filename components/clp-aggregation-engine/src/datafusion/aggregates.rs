@@ -5,6 +5,8 @@ use std::sync::LazyLock;
 
 use arrow_array::Array;
 use arrow_array::ArrayRef;
+use arrow_array::BooleanArray;
+use arrow_array::Int64Array;
 use arrow_array::PrimitiveArray;
 use arrow_array::cast::AsArray;
 use arrow_array::types::ArrowPrimitiveType;
@@ -16,10 +18,13 @@ use datafusion_common::ScalarValue;
 use datafusion_expr::Accumulator;
 use datafusion_expr::AggregateUDF;
 use datafusion_expr::AggregateUDFImpl;
+use datafusion_expr::EmitTo;
+use datafusion_expr::GroupsAccumulator;
 use datafusion_expr::Signature;
 use datafusion_expr::Volatility;
 use datafusion_expr::function::AccumulatorArgs;
 
+use crate::accumulate::SumOverflow;
 use crate::accumulate::add_floats;
 use crate::accumulate::add_integers;
 use crate::accumulate::max_float;
@@ -123,6 +128,17 @@ impl AggregateUDFImpl for PrestoAggregate {
             }),
         })
     }
+
+    fn groups_accumulator_supported(&self, _args: AccumulatorArgs) -> bool {
+        Function::IntegerSum == self.function
+    }
+
+    fn create_groups_accumulator(
+        &self,
+        _args: AccumulatorArgs,
+    ) -> Result<Box<dyn GroupsAccumulator>, DataFusionError> {
+        Ok(Box::new(IntegerSums::default()))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -166,6 +182,77 @@ impl Accumulator for IntegerSum {
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<(), DataFusionError> {
         self.update_batch(states)
+    }
+}
+
+/// The sum of each group.
+#[derive(Debug, Default)]
+struct IntegerSums {
+    sums: Vec<Option<i64>>,
+}
+
+impl GroupsAccumulator for IntegerSums {
+    fn update_batch(
+        &mut self,
+        values: &[ArrayRef],
+        group_indices: &[usize],
+        opt_filter: Option<&BooleanArray>,
+        total_num_groups: usize,
+    ) -> Result<(), DataFusionError> {
+        self.sums.resize(total_num_groups, None);
+        let values = values[0].as_primitive::<Int64Type>();
+        if values.null_count() == values.len() {
+            return Ok(());
+        }
+        for (row, (value, group)) in values.iter().zip(group_indices).enumerate() {
+            let is_selected =
+                opt_filter.is_none_or(|filter| filter.is_valid(row) && filter.value(row));
+            if let Some(value) = value.filter(|_| is_selected) {
+                let sum = &mut self.sums[*group];
+                *sum = Some(
+                    sum.unwrap_or_default()
+                        .checked_add(value)
+                        .ok_or_else(|| DataFusionError::External(Box::new(SumOverflow)))?,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef, DataFusionError> {
+        Ok(Arc::new(Int64Array::from(
+            emit_to.take_needed(&mut self.sums),
+        )))
+    }
+
+    fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>, DataFusionError> {
+        Ok(vec![self.evaluate(emit_to)?])
+    }
+
+    fn merge_batch(
+        &mut self,
+        values: &[ArrayRef],
+        group_indices: &[usize],
+        total_num_groups: usize,
+    ) -> Result<(), DataFusionError> {
+        self.update_batch(values, group_indices, None, total_num_groups)
+    }
+
+    fn convert_to_state(
+        &self,
+        values: &[ArrayRef],
+        opt_filter: Option<&BooleanArray>,
+    ) -> Result<Vec<ArrayRef>, DataFusionError> {
+        if opt_filter.is_some() {
+            return Err(DataFusionError::NotImplemented(
+                "a sum with a filter".to_owned(),
+            ));
+        }
+        Ok(vec![Arc::clone(&values[0])])
+    }
+
+    fn size(&self) -> usize {
+        self.sums.capacity() * size_of::<Option<i64>>()
     }
 }
 

@@ -71,6 +71,40 @@ impl Random {
         self.case_with_rows(5, 40_000)
     }
 
+    /// # Returns
+    ///
+    /// A case whose aggregates are counts and sums of integers, and one to three columns to group
+    /// by.
+    pub fn groups(&mut self, is_large: bool) -> (Case, Vec<usize>) {
+        loop {
+            let mut case = if is_large {
+                self.large_case()
+            } else {
+                self.case()
+            };
+            let integers: Vec<_> = (0..case.columns.len())
+                .filter(|column| ColumnType::Int64 == case.columns[*column])
+                .collect();
+            if integers.is_empty() {
+                continue;
+            }
+            case.aggregates = (0..self.below(5))
+                .map(|_| {
+                    let column = integers[self.below(integers.len())];
+                    match self.below(3) {
+                        0 => aggregate(super::COUNT, None),
+                        1 => aggregate(super::COUNT, Some(column)),
+                        _ => aggregate(super::SUM, Some(column)),
+                    }
+                })
+                .collect();
+            let keys = (0..=self.below(3))
+                .map(|_| integers[self.below(integers.len())])
+                .collect();
+            return (case, keys);
+        }
+    }
+
     fn case_with_rows(&mut self, max_num_tables: usize, max_num_rows: usize) -> Case {
         let only_integers = self.is_true(4);
         let num_requested = self.below(4);

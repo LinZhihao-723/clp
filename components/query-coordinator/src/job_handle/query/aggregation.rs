@@ -54,6 +54,12 @@ pub enum Error {
     #[error(transparent)]
     Aggregation(#[from] clp_rust_utils::task_io::query::aggregation::Error),
 
+    #[error(transparent)]
+    Grouping(#[from] clp_rust_utils::task_io::query::grouping::Error),
+
+    #[error(transparent)]
+    InvalidColumn(#[from] ParseAggregateSpecError),
+
     #[error(
         "`{path}` has several types that `{function}` can aggregate: {}. Append one of them, as in \
          `{path}:{}`",
@@ -100,6 +106,17 @@ pub enum Error {
         function: AggregateFunction,
         path: NonEmptyString,
         requested_type: Option<AggregateColumnType>,
+        actual_types: Vec<&'static str>,
+    },
+
+    #[error(
+        "`{path}` has no strings to group by. Its types in the dataset: {}",
+        if actual_types.is_empty() { "none, the column doesn't exist".to_owned() } else {
+            actual_types.join(", ")
+        }
+    )]
+    NoStrings {
+        path: NonEmptyString,
         actual_types: Vec<&'static str>,
     },
 
@@ -179,6 +196,21 @@ pub struct ColumnAggregateSpec {
 }
 
 impl ColumnAggregateSpec {
+    #[must_use]
+    pub const fn function(&self) -> AggregateFunction {
+        self.function
+    }
+
+    #[must_use]
+    pub const fn path(&self) -> &NonEmptyString {
+        &self.path
+    }
+
+    #[must_use]
+    pub const fn column_type(&self) -> Option<AggregateColumnType> {
+        self.column_type
+    }
+
     /// # Returns
     ///
     /// Whether the column can have the given type, as far as the user has restricted it.
@@ -556,17 +588,17 @@ const AGGREGATE_COLUMN_TYPES: [AggregateColumnType; 3] = [
     AggregateColumnType::Timestamp,
 ];
 
+/// The types in the CLP database of the values that a column of strings has.
+pub(super) const STRING_COLUMN_TYPES: &[ColumnType] = &[
+    ColumnType::ClpString,
+    ColumnType::VarString,
+    ColumnType::StructurizedText,
+    ColumnType::UnstructurizedText,
+];
+
 /// The other types that a column can have, with the names that error messages give them.
 const OTHER_COLUMN_TYPES: [(&str, &[ColumnType]); 5] = [
-    (
-        "string",
-        &[
-            ColumnType::ClpString,
-            ColumnType::VarString,
-            ColumnType::StructurizedText,
-            ColumnType::UnstructurizedText,
-        ],
-    ),
+    ("string", STRING_COLUMN_TYPES),
     ("boolean", &[ColumnType::Boolean]),
     (
         "array",
@@ -732,7 +764,7 @@ struct TypedColumns {
 /// # Returns
 ///
 /// The types in the CLP database of the values that a column of `column_type` has.
-const fn stored_types(column_type: AggregateColumnType) -> &'static [ColumnType] {
+pub(super) const fn stored_types(column_type: AggregateColumnType) -> &'static [ColumnType] {
     match column_type {
         AggregateColumnType::Bigint => &[ColumnType::Integer, ColumnType::DeltaInteger],
         AggregateColumnType::Double => &[
@@ -987,7 +1019,7 @@ async fn resolve_aggregates<ClpDbType: DatasetLookup + MetadataStatistics + Send
 /// ## Forwarded from calls
 ///
 /// * [`MetadataStatistics::get_column_names_by_types`]'s errors, as [`Error::Coordinator`].
-async fn column_type_names<ClpDbType: MetadataStatistics + Send>(
+pub(super) async fn column_type_names<ClpDbType: MetadataStatistics + Send>(
     clp_db: &mut ClpDbType,
     dataset_id: DatasetId,
     metadata_name: &str,
@@ -1028,7 +1060,7 @@ async fn column_type_names<ClpDbType: MetadataStatistics + Send>(
 ///   * a key is empty;
 ///   * a key has an unescaped wildcard; or
 ///   * KQL doesn't know an escape sequence.
-fn column_metadata_name(path: &str) -> Result<String, ParseAggregateSpecError> {
+pub(super) fn column_metadata_name(path: &str) -> Result<String, ParseAggregateSpecError> {
     let invalid_path = |reason| ParseAggregateSpecError::InvalidPath {
         path: path.to_owned(),
         reason,
@@ -1151,6 +1183,7 @@ mod tests {
     use clp_rust_utils::task_io::query::aggregation::AggregationEngine;
     use clp_rust_utils::task_io::query::aggregation::AggregationQuery;
     use clp_rust_utils::task_io::query::aggregation::RowFilter;
+    use clp_rust_utils::task_io::query::grouping::OrderBy;
     use clp_rust_utils::types::non_empty_string::ExpectedNonEmpty;
     use non_empty_string::NonEmptyString;
     use spider_core::task::AggregatorId;
@@ -1173,6 +1206,8 @@ mod tests {
     use super::StopCondition;
     use super::resolve_aggregates;
     use super::run_job;
+    use crate::job_handle::grouping::GroupRequest;
+    use crate::job_handle::grouping::RawGroups;
     use crate::spider_job_submitter::JobOutcome;
     use crate::spider_job_submitter::SpiderJobSubmitter;
 
@@ -1640,6 +1675,140 @@ mod tests {
                 .await
                 .expect_err("the column has no usable type");
             assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    /// Parses a grouping of the dataset `default`, and resolves it.
+    ///
+    /// # Returns
+    ///
+    /// The grouping's parts and limit on success.
+    async fn resolve_groups(
+        group_by: &[&str],
+        aggregates: &[&str],
+        order_by: Option<&str>,
+    ) -> anyhow::Result<(Vec<String>, Vec<String>, Option<OrderBy>)> {
+        let to_strings =
+            |values: &[&str]| -> Vec<String> { values.iter().map(ToString::to_string).collect() };
+        let (group_by, aggregates) = (to_strings(group_by), to_strings(aggregates));
+        let raw = RawGroups {
+            group_by: &group_by,
+            aggregates: &aggregates,
+            order_by,
+        };
+        let query = GroupRequest {
+            dataset: DatasetName::default(),
+            groups: raw.parse()?,
+            limit: None,
+            query_string: NonEmptyString::from_static_str("*"),
+            time_range: TimeRange::default(),
+            ignore_case: false,
+            engine: AggregationEngine::DataFusion,
+        }
+        .resolve(&mut MockClpDb::new())
+        .await?;
+        assert!(raw.is_grouping());
+        Ok((
+            query.group_by().iter().map(ToString::to_string).collect(),
+            query.aggregates().iter().map(ToString::to_string).collect(),
+            query.order_by(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn groups_have_strings_as_keys_and_integers_as_values() -> anyhow::Result<()> {
+        let (group_by, aggregates, order_by) = resolve_groups(
+            &["text", "mixed"],
+            &[
+                "count(*)",
+                "sum(a.integer)",
+                "count(mixed:bigint)",
+                "count(distinct mixed)",
+                r"sum(with\.dot:and colon)",
+            ],
+            Some("count(distinct mixed) desc"),
+        )
+        .await?;
+        assert_eq!(group_by, ["text", "mixed"]);
+        assert_eq!(
+            aggregates,
+            [
+                "count(*)",
+                "sum(a.integer)",
+                "count(mixed)",
+                "count(distinct mixed)",
+                r"sum(with\.dot:and colon)",
+            ]
+        );
+        assert_eq!(
+            order_by,
+            Some(OrderBy {
+                aggregate: 3,
+                descending: true,
+            })
+        );
+        assert!(
+            !RawGroups {
+                group_by: &[],
+                aggregates: &["count(*)".to_owned()],
+                order_by: None,
+            }
+            .is_grouping()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn groups_that_cannot_be_computed_are_errors() {
+        for (group_by, aggregate, order_by, expected) in [
+            (
+                "a.integer",
+                "count(*)",
+                None,
+                "`a.integer` has no strings to group by. Its types in the dataset: bigint",
+            ),
+            (
+                "text",
+                "count(distinct other)",
+                None,
+                "`other` has no strings to group by. Its types in the dataset: none, the column \
+                 doesn't exist",
+            ),
+            (
+                "text",
+                "sum(a.float)",
+                None,
+                "`a.float` has no type that `sum` can aggregate as bigint. Its types in the \
+                 dataset: double",
+            ),
+            ("text", "max(a.integer)", None, "`max(a.integer)` isn't"),
+            (
+                "text",
+                "sum(mixed:double)",
+                None,
+                "`sum(mixed:double)` isn't",
+            ),
+            ("a.*", "count(*)", None, "`a.*` isn't a valid column"),
+            ("", "count(*)", None, "`` isn't a valid column"),
+            ("text", "count(*)", Some("count(*)"), "`count(*)` isn't one"),
+            (
+                "text",
+                "count(*)",
+                Some("sum(x) desc"),
+                "`sum(x) desc` isn't one",
+            ),
+            (
+                "text",
+                "count(*)",
+                Some("count(*) down"),
+                "`count(*) down` isn't one",
+            ),
+        ] {
+            let error = resolve_groups(&[group_by], &[aggregate], order_by)
+                .await
+                .expect_err("the grouping is invalid")
+                .to_string();
+            assert!(error.starts_with(expected), "{error}");
         }
     }
 

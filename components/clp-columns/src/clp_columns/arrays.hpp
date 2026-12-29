@@ -8,6 +8,7 @@
 #include <vector>
 
 #include <clp_columns/clp_columns.h>
+#include <clp_columns/StringKeys.hpp>
 #include <clp_velox/ArchiveCursor.hpp>
 #include <clp_velox/clp_velox.h>
 #include <clp_velox/types.hpp>
@@ -20,6 +21,7 @@ struct Source {
     // The cursor's counters, so they must be constructed before it and destroyed after it.
     clp_velox_stats stats{};
     std::unique_ptr<clp_velox::ArchiveCursor> cursor;
+    StringKeys string_keys;
     // The arrays that refer to memory of `cursor`.
     std::atomic_size_t num_views{0};
 };

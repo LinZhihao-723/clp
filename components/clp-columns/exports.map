@@ -5,6 +5,7 @@
     clp_columns_init;
     clp_columns_open;
     clp_columns_next_batch;
+    clp_columns_get_key_texts;
     clp_columns_get_stats;
     clp_columns_close;
   local:

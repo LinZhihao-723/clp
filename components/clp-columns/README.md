@@ -1,7 +1,7 @@
 # clp-columns
 
-A shared library that reads the number columns of one CLP archive as Arrow arrays. `clp_s` chooses,
-reads and decompresses the tables. The caller gets the rows of each table that can contain matches,
+A shared library that reads the number columns of one CLP archive as Arrow arrays, and its string
+columns as IDs whose texts can be looked up. `clp_s` chooses, reads and decompresses the tables. The caller gets the rows of each table that can contain matches,
 together with the condition that its rows must meet, and filters them itself. Only conditions on
 numbers, booleans and timestamps are supported. The library has a C interface,
 [clp_columns.h](include/clp_columns/clp_columns.h), and is optional: nothing else in CLP needs it to

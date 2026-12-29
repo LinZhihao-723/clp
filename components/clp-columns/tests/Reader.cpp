@@ -6,6 +6,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include <clp_columns/clp_columns.h>
 
@@ -130,6 +131,26 @@ auto Reader::next_into(uint64_t max_rows, std::span<ArrowArray> arrays) -> Statu
             arrays.size(),
             &error
     )};
+    return {.code = code, .message = {message.data(), error.size}};
+}
+
+auto Reader::get_key_texts(std::span<int64_t const> ids, std::vector<std::string>& texts)
+        -> Status {
+    std::array<char, cMessageCapacity> message{};
+    clp_columns_error error{.message = message.data(), .capacity = message.size(), .size = 0};
+    clp_columns_key_texts raw_texts{};
+    auto const code{
+            clp_columns_get_key_texts(m_reader, ids.data(), ids.size(), &raw_texts, &error)
+    };
+    texts.clear();
+    if (CLP_COLUMNS_OK == code) {
+        for (size_t i{0}; i < ids.size(); ++i) {
+            texts.emplace_back(
+                    raw_texts.data + raw_texts.offsets[i],
+                    raw_texts.offsets[i + 1] - raw_texts.offsets[i]
+            );
+        }
+    }
     return {.code = code, .message = {message.data(), error.size}};
 }
 

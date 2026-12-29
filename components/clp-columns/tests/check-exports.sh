@@ -10,6 +10,7 @@ set -o pipefail
 expected="clp_columns_abi_version
 clp_columns_build_info
 clp_columns_close
+clp_columns_get_key_texts
 clp_columns_get_stats
 clp_columns_init
 clp_columns_next_batch

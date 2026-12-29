@@ -1,6 +1,7 @@
 //! A simple evaluation of a query, one row after the other.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 use clp_rust_utils::task_io::query::aggregation::AggregateFunction;
 use clp_rust_utils::task_io::query::aggregation::AggregateValue;
@@ -61,6 +62,57 @@ pub fn aggregate(case: &Case) -> Option<(Vec<AggregateValue>, u64)> {
         })
         .collect::<Option<_>>()?;
     Some((values, matches.len() as u64))
+}
+
+/// # Returns
+///
+/// The counts and sums of each group of `keys` and the number of matching rows, or [`None`] if a
+/// sum overflows.
+pub fn group(case: &Case, keys: &[usize]) -> Option<(super::Groups, u64)> {
+    let integer = |table: &Table, column: usize, row| match value(table, column, row) {
+        None => None,
+        Some(AggregateValue::Int64(value)) => Some(value),
+        Some(value) => panic!("{value:?} isn't an integer"),
+    };
+    let mut groups = BTreeMap::new();
+    let mut num_matches = 0;
+    for table in &case.tables {
+        for row in 0..table.num_rows {
+            let is_match = case.conditions[table.condition]
+                .as_ref()
+                .is_none_or(|condition| is_true(condition, table, row));
+            if !is_match {
+                continue;
+            }
+            num_matches += 1;
+            let key: Vec<_> = keys
+                .iter()
+                .map(|column| integer(table, *column, row))
+                .collect();
+            let values = groups.entry(key).or_insert_with(|| {
+                case.aggregates
+                    .iter()
+                    .map(|aggregate| {
+                        (AggregateFunction::Count == aggregate.function).then_some(0_i64)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            for (sum, aggregate) in values.iter_mut().zip(&case.aggregates) {
+                let value = aggregate
+                    .column
+                    .map_or(Some(1), |column| integer(table, column, row));
+                let Some(value) = value else {
+                    continue;
+                };
+                let value = match aggregate.function {
+                    AggregateFunction::Count => 1,
+                    _ => value,
+                };
+                *sum = Some(sum.unwrap_or(0).checked_add(value)?);
+            }
+        }
+    }
+    Some((groups, num_matches))
 }
 
 /// # Returns

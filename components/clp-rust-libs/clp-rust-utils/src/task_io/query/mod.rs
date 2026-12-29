@@ -1,6 +1,7 @@
 //! Protocol types shared by the Spider tasks that run CLP search queries.
 
 pub mod aggregation;
+pub mod grouping;
 pub mod top_n;
 
 use serde::Deserialize;

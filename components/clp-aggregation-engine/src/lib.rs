@@ -19,6 +19,7 @@ pub use engine::Engine;
 pub use engine::EngineError;
 pub use engine::EngineOutput;
 pub use engine::EngineStats;
+pub use engine::GroupOutput;
 pub use raw_clock::RawInstant;
 pub use reader::ColumnType;
 pub use reader::ReadError;

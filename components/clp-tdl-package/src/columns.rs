@@ -1,6 +1,7 @@
 //! The library that reads the columns of archives: loading it, and calling its C interface, which
 //! `components/clp-columns/include/clp_columns/clp_columns.h` defines.
 
+use std::collections::HashMap;
 use std::mem::offset_of;
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -23,6 +24,8 @@ use clp_aggregation_engine::Comparison;
 use clp_aggregation_engine::Condition;
 use clp_aggregation_engine::Engine;
 use clp_aggregation_engine::EngineError;
+use clp_aggregation_engine::EngineStats;
+use clp_aggregation_engine::GroupOutput;
 use clp_aggregation_engine::RawInstant;
 use clp_aggregation_engine::ReadError;
 use clp_aggregation_engine::ReadErrorKind;
@@ -30,11 +33,20 @@ use clp_aggregation_engine::ReaderStats;
 use clp_aggregation_engine::SharedTableReader;
 use clp_aggregation_engine::TableBatch;
 use clp_aggregation_engine::TableReader;
+use clp_rust_utils::job_config::SearchQuery;
 use clp_rust_utils::task_io::query::aggregation::AggregateColumn;
+use clp_rust_utils::task_io::query::aggregation::AggregateFunction;
+use clp_rust_utils::task_io::query::grouping::GroupMap;
+use clp_rust_utils::task_io::query::grouping::GroupMaps;
+use clp_rust_utils::task_io::query::grouping::GroupQuery;
+use clp_rust_utils::task_io::query::grouping::MapValue;
 use libloading::os::unix::Library;
 use libloading::os::unix::RTLD_LOCAL;
 use libloading::os::unix::RTLD_NOW;
 
+use crate::aggregator_map::AggregatorMap;
+use crate::aggregator_map::MapError;
+use crate::aggregator_map::append_key_part;
 use crate::common::clp_home;
 use crate::velox::ArchiveAggregates;
 use crate::velox::ArchiveRequest;
@@ -87,6 +99,12 @@ pub enum AggregateError {
 
     #[error("the engine returned an invalid value: {0}")]
     InvalidValue(#[from] clp_rust_utils::task_io::query::aggregation::Error),
+
+    #[error("the engine returned invalid groups")]
+    InvalidGroups,
+
+    #[error(transparent)]
+    Map(#[from] MapError),
 }
 
 impl From<ReadError> for AggregateError {
@@ -95,11 +113,44 @@ impl From<ReadError> for AggregateError {
     }
 }
 
+/// An archive whose rows to group.
+///
+/// # Type Parameters
+///
+/// * `'request` - The lifetime of the borrowed location, ID and query.
+pub struct GroupRequest<'request> {
+    /// The path of the archive's file or directory.
+    pub location: &'request str,
+
+    /// The ID that the library's messages name.
+    pub archive_id: &'request str,
+
+    pub query: &'request GroupQuery,
+}
+
+/// The groups of one archive.
+#[derive(Debug)]
+pub struct ArchiveGroups {
+    /// The maps of [`GroupQuery::maps`].
+    pub maps: Vec<AggregatorMap>,
+
+    pub num_groups: usize,
+
+    /// Looking up the texts of the keys.
+    pub text_nanos: u64,
+
+    /// Creating the maps from the groups and the texts.
+    pub map_nanos: u64,
+
+    pub stats: ArchiveStats,
+}
+
 /// The loaded and initialized library. It stays loaded until the process ends.
 #[derive(Debug)]
 pub struct ColumnsLibrary {
     open: OpenFunction,
     next_batch: NextBatchFunction,
+    get_key_texts: GetKeyTextsFunction,
     get_stats: GetStatsFunction,
     close: CloseFunction,
     max_free_memory: u64,
@@ -157,12 +208,13 @@ impl ColumnsLibrary {
         }
 
         // SAFETY: the functions have these types in this version of the interface.
-        let (build_info, init, open, next_batch, get_stats, close) = unsafe {
+        let (build_info, init, open, next_batch, get_key_texts, get_stats, close) = unsafe {
             (
                 resolve::<BuildInfoFunction>(library, c"clp_columns_build_info")?,
                 resolve::<InitFunction>(library, c"clp_columns_init")?,
                 resolve::<OpenFunction>(library, c"clp_columns_open")?,
                 resolve::<NextBatchFunction>(library, c"clp_columns_next_batch")?,
+                resolve::<GetKeyTextsFunction>(library, c"clp_columns_get_key_texts")?,
                 resolve::<GetStatsFunction>(library, c"clp_columns_get_stats")?,
                 resolve::<CloseFunction>(library, c"clp_columns_close")?,
             )
@@ -191,6 +243,7 @@ impl ColumnsLibrary {
         Ok(Self {
             open,
             next_batch,
+            get_key_texts,
             get_stats,
             close,
             max_free_memory,
@@ -250,7 +303,14 @@ impl ColumnsLibrary {
             })
             .collect();
 
-        let reader = Arc::new(Mutex::new(ArchiveReader::open(self, request, &columns)?));
+        let raw_columns: Vec<_> = columns.into_iter().map(RawColumn::from).collect();
+        let reader = Arc::new(Mutex::new(ArchiveReader::open(
+            self,
+            request.location,
+            request.archive_id,
+            request.query.query(),
+            &raw_columns,
+        )?));
         let shared_reader: SharedTableReader = Arc::clone(&reader) as _;
         let output = engine.aggregate(&bound_aggregates, &shared_reader)?;
         let reader_stats = reader
@@ -274,25 +334,249 @@ impl ColumnsLibrary {
             .collect::<Result<_, _>>()?;
         Ok(ArchiveAggregates {
             values,
-            stats: ArchiveStats {
-                num_schemas_matched: reader_stats.num_schemas_matched,
-                num_schemas_scanned: reader_stats.num_schemas_scanned,
-                num_rows_scanned: reader_stats.num_rows_scanned,
-                num_rows_matched: output.stats.num_rows_matched,
-                num_batches: reader_stats.num_batches,
-                total_nanos,
-                open_nanos: reader_stats.open_nanos,
-                table_nanos: reader_stats.table_nanos,
-                filter_nanos: output.stats.filter_nanos,
-                column_nanos: reader_stats.column_nanos,
-                aggregation_nanos: output.stats.aggregation_nanos,
-                num_schemas_counted: reader_stats.num_schemas_counted,
-                num_values_viewed: reader_stats.num_values_viewed,
-                num_values_copied: reader_stats.num_values_copied,
-                num_table_bytes_decompressed: reader_stats.num_table_bytes_decompressed,
-                num_table_bytes_read: reader_stats.num_table_bytes_read,
-            },
+            stats: combine_stats(reader_stats, output.stats, total_nanos),
         })
+    }
+
+    /// Groups the events of an archive that match the query, with `engine`.
+    ///
+    /// # Returns
+    ///
+    /// The archive's maps on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`ArchiveReader::open`]'s errors.
+    /// * [`Engine::group`]'s errors.
+    /// * [`KeyParts::new`]'s errors.
+    /// * [`create_map`]'s errors.
+    pub fn group_archive(
+        &'static self,
+        request: &GroupRequest,
+        engine: &dyn Engine,
+    ) -> Result<ArchiveGroups, AggregateError> {
+        let start = RawInstant::now();
+        let GroupMaps {
+            keys: key_paths,
+            maps,
+            ..
+        } = request.query.maps();
+        let mut columns: Vec<_> = key_paths
+            .iter()
+            .map(|path| RawColumn::new(path.as_str(), COLUMN_STRING_KEY))
+            .collect();
+        let mut number_paths: Vec<&str> = Vec::new();
+        let mut aggregates = Vec::new();
+        let value_indices: Vec<usize> = maps
+            .iter()
+            .map(|map| {
+                let (function, path) = match &map.value {
+                    MapValue::CountAll => (AggregateFunction::Count, None),
+                    MapValue::Count(path) => (AggregateFunction::Count, Some(path.as_str())),
+                    MapValue::Sum(path) => (AggregateFunction::Sum, Some(path.as_str())),
+                };
+                let column = path.map(|path| {
+                    let index = number_paths
+                        .iter()
+                        .position(|known| *known == path)
+                        .unwrap_or_else(|| {
+                            number_paths.push(path);
+                            columns.push(RawColumn::new(path, COLUMN_INT64));
+                            number_paths.len() - 1
+                        });
+                    key_paths.len() + index
+                });
+                let aggregate = BoundAggregate { function, column };
+                aggregates
+                    .iter()
+                    .position(|known| *known == aggregate)
+                    .unwrap_or_else(|| {
+                        aggregates.push(aggregate);
+                        aggregates.len() - 1
+                    })
+            })
+            .collect();
+        let keys: Vec<_> = (0..key_paths.len()).collect();
+
+        let reader = Arc::new(Mutex::new(ArchiveReader::open(
+            self,
+            request.location,
+            request.archive_id,
+            request.query.query(),
+            &columns,
+        )?));
+        let shared_reader: SharedTableReader = Arc::clone(&reader) as _;
+        let output = engine.group(&keys, &aggregates, &shared_reader)?;
+        let num_groups = output.keys.first().map_or(0, Vec::len);
+        if keys.len() != output.keys.len()
+            || aggregates.len() != output.values.len()
+            || output
+                .keys
+                .iter()
+                .chain(&output.values)
+                .any(|column| num_groups != column.len())
+        {
+            return Err(AggregateError::InvalidGroups);
+        }
+
+        let text_start = RawInstant::now();
+        let (key_parts, reader_stats) = {
+            let reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
+            let key_parts = output
+                .keys
+                .iter()
+                .map(|ids| KeyParts::new(ids, &reader))
+                .collect::<Result<Vec<_>, _>>()?;
+            (key_parts, reader.stats())
+        };
+        drop(shared_reader);
+        drop(reader);
+        let text_nanos = text_start.elapsed_nanos();
+
+        let map_start = RawInstant::now();
+        let maps = maps
+            .iter()
+            .zip(value_indices)
+            .map(|(map, value_index)| create_map(map, &output, value_index, &key_parts))
+            .collect::<Result<_, _>>()?;
+        Ok(ArchiveGroups {
+            maps,
+            num_groups,
+            text_nanos,
+            map_nanos: map_start.elapsed_nanos(),
+            stats: combine_stats(reader_stats, output.stats, start.elapsed_nanos()),
+        })
+    }
+}
+
+/// The parts of the keys for the strings of a column.
+struct KeyParts {
+    data: Vec<u8>,
+
+    /// The end of each part in `data`.
+    ends: Vec<usize>,
+
+    /// The part of each group.
+    indices: Vec<usize>,
+}
+
+impl KeyParts {
+    /// Factory function.
+    ///
+    /// # Returns
+    ///
+    /// The parts for `ids`, which has the ID of each group's string, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`ArchiveReader::append_key_parts`]'s errors.
+    fn new(ids: &[Option<i64>], reader: &ArchiveReader) -> Result<Self, ReadError> {
+        let mut parts = Self {
+            data: Vec::new(),
+            ends: Vec::new(),
+            indices: Vec::with_capacity(ids.len()),
+        };
+        append_key_part(&mut parts.data, None);
+        parts.ends.push(parts.data.len());
+
+        let mut known: HashMap<i64, usize> = HashMap::new();
+        let mut distinct_ids = Vec::new();
+        for id in ids {
+            parts.indices.push(id.map_or(0, |id| {
+                *known.entry(id).or_insert_with(|| {
+                    distinct_ids.push(id);
+                    distinct_ids.len()
+                })
+            }));
+        }
+        reader.append_key_parts(&distinct_ids, &mut parts.data, &mut parts.ends)?;
+        Ok(parts)
+    }
+
+    /// # Returns
+    ///
+    /// The part of a group.
+    fn get(&self, group: usize) -> &[u8] {
+        let index = self.indices[group];
+        let begin = index.checked_sub(1).map_or(0, |last| self.ends[last]);
+        &self.data[begin..self.ends[index]]
+    }
+}
+
+/// # Returns
+///
+/// The map of an archive on success, whose numbers are `output.values[value_index]`.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`AggregateError::InvalidGroups`] if a count is NULL.
+///
+/// ## Forwarded from calls
+///
+/// * [`AggregatorMap::add`]'s errors.
+/// * [`AggregatorMap::check_total`]'s errors.
+fn create_map(
+    description: &GroupMap,
+    output: &GroupOutput,
+    value_index: usize,
+    key_parts: &[KeyParts],
+) -> Result<AggregatorMap, AggregateError> {
+    let mut map = AggregatorMap::default();
+    let mut key = Vec::new();
+    for (group, value) in output.values[value_index].iter().enumerate() {
+        if let Some(column) = description.not_null
+            && output.keys[column][group].is_none()
+        {
+            continue;
+        }
+        let number = match (&description.value, value) {
+            (_, Some(value)) => *value,
+            (MapValue::Sum(_), None) => 0,
+            (MapValue::CountAll | MapValue::Count(_), None) => {
+                return Err(AggregateError::InvalidGroups);
+            }
+        };
+        key.clear();
+        for column in &description.keys {
+            key.extend_from_slice(key_parts[*column].get(group));
+        }
+        map.add(&key, number)?;
+    }
+    map.check_total()?;
+    Ok(map)
+}
+
+/// # Returns
+///
+/// The statistics of an archive.
+const fn combine_stats(
+    reader_stats: ReaderStats,
+    engine_stats: EngineStats,
+    total_nanos: u64,
+) -> ArchiveStats {
+    ArchiveStats {
+        num_schemas_matched: reader_stats.num_schemas_matched,
+        num_schemas_scanned: reader_stats.num_schemas_scanned,
+        num_rows_scanned: reader_stats.num_rows_scanned,
+        num_rows_matched: engine_stats.num_rows_matched,
+        num_batches: reader_stats.num_batches,
+        total_nanos,
+        open_nanos: reader_stats.open_nanos,
+        table_nanos: reader_stats.table_nanos,
+        filter_nanos: engine_stats.filter_nanos,
+        column_nanos: reader_stats.column_nanos,
+        aggregation_nanos: engine_stats.aggregation_nanos,
+        num_schemas_counted: reader_stats.num_schemas_counted,
+        num_values_viewed: reader_stats.num_values_viewed,
+        num_values_copied: reader_stats.num_values_copied,
+        num_table_bytes_decompressed: reader_stats.num_table_bytes_decompressed,
+        num_table_bytes_read: reader_stats.num_table_bytes_read,
     }
 }
 
@@ -338,7 +622,7 @@ impl ArchiveReader {
     ///
     /// # Returns
     ///
-    /// The archive on success, whose first columns are `columns`.
+    /// The archive on success, whose first columns are `raw_columns`.
     ///
     /// # Errors
     ///
@@ -353,11 +637,11 @@ impl ArchiveReader {
     /// * [`RawLayout::conditions`]'s errors.
     fn open(
         library: &'static ColumnsLibrary,
-        request: &ArchiveRequest,
-        columns: &[&AggregateColumn],
+        location: &str,
+        archive_id: &str,
+        search: &SearchQuery,
+        raw_columns: &[RawColumn],
     ) -> Result<Self, ReadError> {
-        let search = request.query.query();
-        let raw_columns: Vec<_> = columns.iter().copied().map(RawColumn::from).collect();
         let begin_millisecs = search.time_range.begin_timestamp_millisecs();
         let end_millisecs = search.time_range.end_timestamp_millisecs();
         let mut flags = 0;
@@ -373,8 +657,8 @@ impl ArchiveReader {
         let raw_request = RawRequest {
             source: SOURCE_FILESYSTEM,
             source_reserved: 0,
-            location: RawString::from(request.location),
-            archive_id: RawString::from(request.archive_id),
+            location: RawString::from(location),
+            archive_id: RawString::from(archive_id),
             query: RawString::from(search.query_string.as_str()),
             begin_millisecs: begin_millisecs.unwrap_or(0),
             end_millisecs: end_millisecs.unwrap_or(0),
@@ -423,6 +707,61 @@ impl ArchiveReader {
             return Err(internal_error("the library returned other columns"));
         }
         Ok(reader)
+    }
+
+    /// Appends the part of a key for the string of each of `ids` to `parts`, and its end to `ends`.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`ReadError`] if the library returns invalid offsets.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`call`]'s errors, as [`ReadError`].
+    /// * [`raw_slice`]'s errors.
+    fn append_key_parts(
+        &self,
+        ids: &[i64],
+        parts: &mut Vec<u8>,
+        ends: &mut Vec<usize>,
+    ) -> Result<(), ReadError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut texts = RawKeyTexts::default();
+        let _guard = lock_library();
+        call(|error| -> i32 {
+            // SAFETY: the reader is open, and all pointers are valid during the call.
+            unsafe {
+                (self.library.get_key_texts)(
+                    self.reader.as_ptr(),
+                    ids.as_ptr(),
+                    raw_len(ids.len()),
+                    &raw mut texts,
+                    error,
+                )
+            }
+        })
+        .map_err(to_read_error)?;
+
+        // SAFETY: the texts are valid until the next call for this reader, for which the guard of
+        // this one has to be dropped.
+        let (offsets, data) = unsafe {
+            let offsets = raw_slice(texts.offsets, raw_len(ids.len() + 1))?;
+            (offsets, raw_slice(texts.data, offsets[ids.len()])?)
+        };
+        for range in offsets.windows(2) {
+            let text = usize::try_from(range[0])
+                .ok()
+                .zip(usize::try_from(range[1]).ok())
+                .and_then(|(begin, end)| data.get(begin..end))
+                .ok_or_else(|| internal_error("the library returned invalid texts"))?;
+            append_key_part(parts, Some(text));
+            ends.push(parts.len());
+        }
+        Ok(())
     }
 }
 
@@ -524,7 +863,9 @@ impl Drop for ArchiveReader {
 // SAFETY: the interface allows a reader to move between threads.
 unsafe impl Send for ArchiveReader {}
 
-const ABI_VERSION: u32 = 1;
+const ABI_VERSION: u32 = 2;
+const COLUMN_INT64: i32 = 0;
+const COLUMN_STRING_KEY: i32 = 5;
 const LOG_LEVEL_WARNING: i32 = 1;
 const SOURCE_FILESYSTEM: i32 = 0;
 const FLAG_HAS_BEGIN: u32 = 1;
@@ -549,6 +890,7 @@ const _: () = {
     assert!(16 == size_of::<RawCondition>());
     assert!(32 == size_of::<RawLayout>());
     assert!(16 == size_of::<RawBatch>());
+    assert!(16 == size_of::<RawKeyTexts>());
     assert!(96 == size_of::<RawStats>());
 };
 
@@ -569,6 +911,8 @@ type NextBatchFunction = unsafe extern "C" fn(
     u64,
     *mut RawError,
 ) -> i32;
+type GetKeyTextsFunction =
+    unsafe extern "C" fn(*mut RawReader, *const i64, u64, *mut RawKeyTexts, *mut RawError) -> i32;
 type GetStatsFunction = unsafe extern "C" fn(*const RawReader, *mut RawStats);
 type CloseFunction = unsafe extern "C" fn(*mut RawReader);
 
@@ -717,6 +1061,22 @@ struct RawBatch {
     condition: u64,
 }
 
+/// Mirror of `clp_columns_key_texts`.
+#[repr(C)]
+struct RawKeyTexts {
+    data: *const u8,
+    offsets: *const u64,
+}
+
+impl Default for RawKeyTexts {
+    fn default() -> Self {
+        Self {
+            data: std::ptr::null(),
+            offsets: std::ptr::null(),
+        }
+    }
+}
+
 /// Mirror of `clp_columns_stats`.
 #[derive(Default)]
 #[repr(C)]
@@ -740,7 +1100,7 @@ struct RawStats {
 /// The type for a constant of the interface, or [`None`] if it's unknown.
 const fn column_type(raw_type: i32) -> Option<ColumnType> {
     match raw_type {
-        0 | 2 => Some(ColumnType::Int64),
+        COLUMN_INT64 | 2 | COLUMN_STRING_KEY => Some(ColumnType::Int64),
         1 => Some(ColumnType::Float64),
         3 => Some(ColumnType::Boolean),
         _ => None,
@@ -1000,17 +1360,24 @@ mod tests {
     use clp_rust_utils::task_io::query::aggregation::AggregateColumn;
     use clp_rust_utils::task_io::query::aggregation::AggregateColumnType;
     use clp_rust_utils::task_io::query::aggregation::AggregateValue;
+    use clp_rust_utils::task_io::query::aggregation::AggregationEngine;
     use clp_rust_utils::task_io::query::aggregation::AggregationQuery;
+    use clp_rust_utils::task_io::query::grouping::GroupAggregate;
+    use clp_rust_utils::task_io::query::grouping::GroupQuery;
     use clp_rust_utils::types::non_empty_string::ExpectedNonEmpty;
     use non_empty_string::NonEmptyString;
 
     use super::AggregateError;
+    use super::AggregatorMap;
     use super::ArchiveAggregates;
+    use super::ArchiveGroups;
     use super::ArchiveRequest;
     use super::ArchiveStats;
     use super::BoundAggregate;
     use super::ColumnsLibrary;
+    use super::GroupRequest;
     use super::LoadError;
+    use super::MapError;
     use crate::test_utils::build_columns_stub;
     use crate::velox::VeloxLibrary;
 
@@ -1171,6 +1538,139 @@ mod tests {
                     )?
                     .values,
                 [3, 4, -6].map(AggregateValue::Int64)
+            );
+        }
+        Ok(())
+    }
+
+    /// # Returns
+    ///
+    /// The pairs of a map in the order of their keys.
+    fn pairs(map: &AggregatorMap) -> Vec<(Vec<u8>, i64)> {
+        let mut pairs: Vec<_> = map
+            .iter()
+            .map(|(key, number)| (key.to_vec(), number))
+            .collect();
+        pairs.sort_unstable();
+        pairs
+    }
+
+    #[test]
+    fn archives_become_maps_by_the_texts_of_their_keys() -> anyhow::Result<()> {
+        let archives = Archives::new()?;
+        let path = |path: &str| NonEmptyString::new(path.to_owned()).expect("the path isn't empty");
+        let query = |group_by: &[&str], aggregates| {
+            GroupQuery::new(
+                search_query(),
+                group_by.iter().copied().map(path).collect(),
+                aggregates,
+                None,
+                None,
+                AggregationEngine::DataFusion,
+            )
+        };
+        let location = archives.directory.path().join("archive");
+        let group = |content: &str, query: &GroupQuery, engine: &dyn Engine| {
+            std::fs::write(&location, content).expect("the directory is writable");
+            archives.library.group_archive(
+                &GroupRequest {
+                    location: location.to_str().expect("the path is valid Unicode"),
+                    archive_id: "the-id",
+                    query,
+                },
+                engine,
+            )
+        };
+        let engines = [
+            &DataFusionEngine::default() as &dyn Engine,
+            &LoopEngine::default(),
+        ];
+
+        // The columns are the keys `g` and `d`, and the integer `x`.
+        let all = query(
+            &["g"],
+            vec![
+                GroupAggregate::Sum(path("x")),
+                GroupAggregate::CountAll,
+                GroupAggregate::CountDistinct(path("d")),
+            ],
+        )?;
+        let content = "condition\ntable 0 4 0,1,5,5 5,5,5,6 1,2,3,-3\ntable 0 2 5,0 7,7 -\ntable \
+                       0 1 - - 9\ntable 0 1 - - -\ntable 0 1 7 - -\ntable 0 1 1000 5 8";
+        for engine in engines {
+            let ArchiveGroups {
+                maps, num_groups, ..
+            } = group(content, &all, engine)?;
+            assert_eq!(num_groups, 9);
+            let long = pairs(&maps[0]).pop().expect("there are groups").0;
+            assert_eq!(long.len(), 1000);
+            let numbers = |sums: [i64; 6]| -> Vec<(Vec<u8>, i64)> {
+                [
+                    b"\0\0\0\x01".as_slice(),
+                    b"\0\x01",
+                    b"a\0\xffb\0\x01",
+                    b"key 5\0\x01",
+                    b"key 7\0\x01",
+                    &long,
+                ]
+                .into_iter()
+                .map(<[u8]>::to_vec)
+                .zip(sums)
+                .collect()
+            };
+            assert_eq!(pairs(&maps[0]), numbers([9, 1, 2, 0, 0, 8]));
+            assert_eq!(pairs(&maps[1]), numbers([1, 1, 1, 2, 0, 1]));
+            assert_eq!(pairs(&maps[2]), numbers([2, 2, 1, 3, 1, 1]));
+            let distinct = pairs(&maps[3]);
+            assert_eq!(distinct.len(), 9);
+            assert_eq!(
+                distinct[..5],
+                [
+                    (b"\0\0\0\x01\0\0\0\x01".to_vec(), 2),
+                    (b"\0\x01key 5\0\x01".to_vec(), 1),
+                    (b"\0\x01key 7\0\x01".to_vec(), 1),
+                    (b"a\0\xffb\0\x01key 5\0\x01".to_vec(), 1),
+                    (b"key 5\0\x01key 5\0\x01".to_vec(), 1),
+                ]
+            );
+        }
+
+        let distinct = query(&[], vec![GroupAggregate::CountDistinct(path("d"))])?;
+        for engine in engines {
+            let groups = group("condition\ntable 0 3 5,0,5\ntable 0 2 -", &distinct, engine)?;
+            assert_eq!(
+                pairs(&groups.maps[0]),
+                [(b"\0\x01".to_vec(), 1), (b"key 5\0\x01".to_vec(), 2)]
+            );
+            assert_eq!(pairs(&group("", &distinct, engine)?.maps[0]), []);
+
+            let error = group("condition\ntable 0 1 -1", &distinct, engine)
+                .expect_err("the key has no text");
+            assert_eq!(error.to_string(), "ARCHIVE_READ: a key has no text");
+        }
+
+        let sum = query(&["g"], vec![GroupAggregate::Sum(path("x"))])?;
+        for engine in engines {
+            for values in [
+                "9223372036854775807,-1",
+                "4611686018427387904,-4611686018427387904",
+            ] {
+                let content = format!("condition\ntable 0 2 5,6 {values}");
+                let error = group(&content, &sum, engine).expect_err("the total is too large");
+                assert!(
+                    matches!(error, AggregateError::Map(MapError::Overflow)),
+                    "{error:?}"
+                );
+            }
+            let error = group(
+                "condition\ntable 0 2 5,5 9223372036854775807,1",
+                &sum,
+                engine,
+            )
+            .expect_err("the sum is too large");
+            assert!(
+                matches!(error, AggregateError::Engine(EngineError::Overflow)),
+                "{error:?}"
             );
         }
         Ok(())

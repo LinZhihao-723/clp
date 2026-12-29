@@ -17,6 +17,7 @@
 #include <fmt/format.h>
 
 #include <clp_columns/clp_columns.h>
+#include <clp_columns/StringKeys.hpp>
 #include <clp_s/ColumnReader.hpp>
 #include <clp_s/SchemaTree.hpp>
 #include <clp_s/Utils.hpp>
@@ -149,8 +150,9 @@ template <typename ValueType>
         ColumnType type,
         clp_s::BaseColumnReader& column_reader,
         RowBatch const& batch,
-        clp_velox_stats& stats
+        Source& source
 ) -> Values {
+    auto& stats{source.stats};
     auto const node_type{column_reader.get_type()};
     switch (type) {
         case ColumnType::Int64:
@@ -200,6 +202,24 @@ template <typename ValueType>
                 return view_values(reader.get_values(), batch, stats);
             }
             break;
+        case ColumnType::StringKey:
+            if (NodeType::VarString == node_type) {
+                auto const& reader{dynamic_cast<clp_s::VariableStringColumnReader&>(column_reader)};
+                return view_values(reader.get_variable_ids(), batch, stats);
+            }
+            if (NodeType::ClpString == node_type) {
+                auto const& reader{dynamic_cast<clp_s::ClpStringColumnReader&>(column_reader)};
+                stats.num_values_copied += batch.num_rows;
+                std::shared_ptr<int64_t[]> const copy{new int64_t[batch.num_rows]};
+                source.string_keys.get_ids(
+                        reader,
+                        batch.begin_row_idx,
+                        source.cursor->get_archive_reader(),
+                        {copy.get(), batch.num_rows}
+                );
+                return {.data = copy.get(), .copy = copy};
+            }
+            break;
         default:
             break;
     }
@@ -230,7 +250,7 @@ auto export_arrays(
         values.at(column_idx)
                 = same_column_idx < column_idx
                           ? values.at(same_column_idx)
-                          : read_values(column_types.at(column_idx), *reader, batch, source->stats);
+                          : read_values(column_types.at(column_idx), *reader, batch, *source);
         owners.at(column_idx) = std::make_unique<ArrayOwner>(values.at(column_idx), source);
     }
 

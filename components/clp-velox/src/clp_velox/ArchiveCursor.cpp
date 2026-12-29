@@ -250,6 +250,8 @@ auto get_literal_type(ColumnType type) -> literal_type_bitmask_t {
             return LiteralType::FloatT;
         case ColumnType::Timestamp:
             return LiteralType::TimestampT;
+        case ColumnType::StringKey:
+            return LiteralType::StringT;
         default:
             break;
     }

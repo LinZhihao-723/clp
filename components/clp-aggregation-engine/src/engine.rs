@@ -3,6 +3,7 @@
 use clp_rust_utils::task_io::query::aggregation::AggregateFunction;
 use clp_rust_utils::task_io::query::aggregation::AggregateValue;
 
+use crate::ColumnType;
 use crate::ReadError;
 use crate::SharedTableReader;
 
@@ -36,6 +37,34 @@ pub trait Engine {
         aggregates: &[BoundAggregate],
         reader: &SharedTableReader,
     ) -> Result<EngineOutput, EngineError>;
+
+    /// Groups the rows that match the conditions of their tables by the values of `keys`, which are
+    /// indices into [`TableReader::columns`], and aggregates each group. NULL is a key like any
+    /// other. All arrays of the reader have been dropped when this returns.
+    ///
+    /// The values follow the same rules as those of [`Self::aggregate`].
+    ///
+    /// # Returns
+    ///
+    /// The groups in any order on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * The same as those of [`Self::aggregate`].
+    ///
+    /// [`TableReader::columns`]: crate::TableReader::columns
+    fn group(
+        &self,
+        _keys: &[usize],
+        _aggregates: &[BoundAggregate],
+        _reader: &SharedTableReader,
+    ) -> Result<GroupOutput, EngineError> {
+        Err(EngineError::Unsupported(
+            "the engine can't group rows".to_owned(),
+        ))
+    }
 }
 
 /// An aggregate over a column of a [`TableReader`].
@@ -60,6 +89,18 @@ pub struct EngineOutput {
     pub stats: EngineStats,
 }
 
+/// The groups that an engine computed for an archive.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GroupOutput {
+    /// For each key, its value in each group.
+    pub keys: Vec<Vec<Option<i64>>>,
+
+    /// For each aggregate, its value in each group. [`None`] is NULL.
+    pub values: Vec<Vec<Option<i64>>>,
+
+    pub stats: EngineStats,
+}
+
 /// What the engine's part of aggregating an archive took, by `CLOCK_MONOTONIC_RAW`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct EngineStats {
@@ -70,6 +111,36 @@ pub struct EngineStats {
     pub filter_nanos: u64,
 
     pub aggregation_nanos: u64,
+}
+
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`EngineError::Unsupported`] if there are no keys, or if [`Engine::group`] can't use a key or
+///   an aggregate, whatever the engine.
+pub fn check_groups(
+    keys: &[usize],
+    aggregates: &[BoundAggregate],
+    columns: &[ColumnType],
+) -> Result<(), EngineError> {
+    let is_integer = |column: usize| Some(&ColumnType::Int64) == columns.get(column);
+    let is_supported = !keys.is_empty()
+        && keys.iter().copied().all(is_integer)
+        && aggregates
+            .iter()
+            .all(|BoundAggregate { function, column }| match function {
+                AggregateFunction::Count => column.is_none_or(is_integer),
+                AggregateFunction::Sum => column.is_some_and(is_integer),
+                AggregateFunction::Min | AggregateFunction::Max => false,
+            });
+    if is_supported {
+        Ok(())
+    } else {
+        Err(EngineError::Unsupported(format!(
+            "can't compute {aggregates:?} for groups by {keys:?} of the columns {columns:?}"
+        )))
+    }
 }
 
 /// An error aggregating an archive.

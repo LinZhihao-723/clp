@@ -335,6 +335,22 @@ public:
      */
     auto get_encoded_vars(uint64_t cur_message) -> UnalignedMemSpan<int64_t>;
 
+    /**
+     * @return The log type ID and the offset of the variables of each message, as
+     * `ClpStringColumnWriter` encodes them. Valid as long as the table that they were loaded from.
+     */
+    [[nodiscard]] auto get_encoded_log_types() const -> UnalignedMemSpan<uint64_t> {
+        return m_logtypes;
+    }
+
+    /**
+     * @return The encoded variables of all messages, valid as long as the table that they were
+     * loaded from.
+     */
+    [[nodiscard]] auto get_all_encoded_vars() const -> UnalignedMemSpan<int64_t> {
+        return m_encoded_vars;
+    }
+
 private:
     std::shared_ptr<VariableDictionaryReader> m_var_dict;
     std::shared_ptr<LogTypeDictionaryReader> m_log_dict;
@@ -389,6 +405,14 @@ public:
      * @return The encoded logtype id
      */
     auto get_variable_id(uint64_t cur_message) -> uint64_t;
+
+    /**
+     * @return The variable ID of each message, valid as long as the table that they were loaded
+     * from.
+     */
+    [[nodiscard]] auto get_variable_ids() const -> UnalignedMemSpan<uint64_t> {
+        return m_variables;
+    }
 
 private:
     // Data members

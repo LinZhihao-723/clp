@@ -43,6 +43,8 @@ struct clp_columns_reader {
     std::vector<RowFilter::Condition> conditions;
     std::vector<clp_columns_condition> raw_conditions;
     std::optional<RunError> error;
+    std::string key_text_data;
+    std::vector<uint64_t> key_text_offsets;
 };
 
 namespace clp_columns { namespace {
@@ -57,6 +59,7 @@ static_assert(CLP_COLUMNS_COLUMN_INT64 == static_cast<int32_t>(ColumnType::Int64
 static_assert(CLP_COLUMNS_COLUMN_FLOAT64 == static_cast<int32_t>(ColumnType::Float64));
 static_assert(CLP_COLUMNS_COLUMN_TIMESTAMP == static_cast<int32_t>(ColumnType::Timestamp));
 static_assert(CLP_COLUMNS_COLUMN_BOOLEAN == static_cast<int32_t>(ColumnType::Boolean));
+static_assert(CLP_COLUMNS_COLUMN_STRING_KEY == static_cast<int32_t>(ColumnType::StringKey));
 
 constexpr int64_t cNanosecondsInMillisecond{1000LL * 1000LL};
 
@@ -235,6 +238,7 @@ auto to_column(clp_columns_column const& column) -> Column {
         case CLP_COLUMNS_COLUMN_INT64:
         case CLP_COLUMNS_COLUMN_FLOAT64:
         case CLP_COLUMNS_COLUMN_TIMESTAMP:
+        case CLP_COLUMNS_COLUMN_STRING_KEY:
             break;
         default:
             throw_invalid_argument(fmt::format("unknown column type: {}", column.type));
@@ -444,6 +448,46 @@ auto clp_columns_next_batch(
         }
     })};
     return is_in_use ? CLP_COLUMNS_IN_USE : status;
+}
+
+auto clp_columns_get_key_texts(
+        clp_columns_reader* reader,
+        int64_t const* ids,
+        uint64_t num_ids,
+        clp_columns_key_texts* texts,
+        clp_columns_error* error
+) noexcept -> int32_t {
+    return clp_columns::run_guarded(error, [&] {
+        clp_columns::validate_error(error);
+        if (nullptr == reader) {
+            clp_columns::throw_invalid_argument("there is no reader");
+        }
+        if (nullptr == texts) {
+            clp_columns::throw_invalid_argument("there is no buffer for the texts");
+        }
+        auto const id_view{clp_columns::to_span(ids, num_ids, "the IDs")};
+        if (reader->error.has_value()) {
+            throw RunError{reader->error.value()};
+        }
+
+        auto& source{*reader->source};
+        ScopedTimer const timer{source.stats.column_nanos};
+        reader->key_text_data.clear();
+        reader->key_text_offsets.assign(1, 0);
+        clp_columns::map_read_errors([&] {
+            for (auto const id : id_view) {
+                source.string_keys.append_text(
+                        id,
+                        source.cursor->get_archive_reader(),
+                        reader->key_text_data
+                );
+                reader->key_text_offsets.push_back(reader->key_text_data.size());
+            }
+        });
+        *texts
+                = {.data = reader->key_text_data.data(), .offsets = reader->key_text_offsets.data()
+                };
+    });
 }
 
 auto clp_columns_get_stats(clp_columns_reader const* reader, clp_columns_stats* stats) noexcept

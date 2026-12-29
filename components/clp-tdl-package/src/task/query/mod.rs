@@ -24,6 +24,7 @@ pub mod aggregation;
 mod archive_input;
 mod commit;
 mod extract;
+pub mod grouping;
 mod results_cache;
 mod search;
 mod top_n;

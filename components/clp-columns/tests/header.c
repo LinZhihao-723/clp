@@ -19,6 +19,7 @@ ASSERT_LAYOUT(clp_columns_condition_node, 40, 8);
 ASSERT_LAYOUT(clp_columns_condition, 16, 8);
 ASSERT_LAYOUT(clp_columns_layout, 32, 8);
 ASSERT_LAYOUT(clp_columns_batch, 16, 8);
+ASSERT_LAYOUT(clp_columns_key_texts, 16, 8);
 ASSERT_LAYOUT(clp_columns_stats, 96, 8);
 ASSERT_LAYOUT(struct ArrowArray, 80, 8);
 

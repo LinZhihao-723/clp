@@ -9,7 +9,9 @@
      table <condition> <n> <values>...
                                 a table with n rows. For each column, the values without spaces and
                                 separated by commas, or `-` if the table doesn't have it
-     fail <s> <text>            reading fails here with this status and message */
+     fail <s> <text>            reading fails here with this status and message
+   The text of the key 0 is empty, that of 1 has a zero byte, that of a key from 1000 on is as long
+   as its value, and negative keys have none. */
 
 #include <clp_columns/clp_columns.h>
 
@@ -60,6 +62,8 @@ struct clp_columns_reader {
     clp_columns_condition conditions[cMaxNumConditions];
     uint64_t num_conditions;
     clp_columns_stats stats;
+    char* key_data;
+    uint64_t* key_offsets;
 };
 
 static int32_t init_status = CLP_COLUMNS_NOT_INITIALIZED;
@@ -366,6 +370,43 @@ int32_t clp_columns_next_batch(
     return CLP_COLUMNS_OK;
 }
 
+int32_t clp_columns_get_key_texts(
+        clp_columns_reader* reader,
+        int64_t const* ids,
+        uint64_t num_ids,
+        clp_columns_key_texts* texts,
+        clp_columns_error* error
+) {
+    free(reader->key_data);
+    free(reader->key_offsets);
+    uint64_t capacity = 1;
+    for (uint64_t i = 0; i < num_ids; ++i) {
+        if (0 > ids[i]) {
+            reader->key_data = NULL;
+            reader->key_offsets = NULL;
+            return fail(error, CLP_COLUMNS_ARCHIVE_READ, "a key has no text");
+        }
+        capacity += 32 + (uint64_t)ids[i];
+    }
+    reader->key_data = malloc(capacity);
+    reader->key_offsets = calloc(num_ids + 1, sizeof(uint64_t));
+    char* end = reader->key_data;
+    for (uint64_t i = 0; i < num_ids; ++i) {
+        if (1 == ids[i]) {
+            memcpy(end, "a\0b", 3);
+            end += 3;
+        } else if (1000 <= ids[i]) {
+            memset(end, 'x', (size_t)ids[i]);
+            end += ids[i];
+        } else if (0 != ids[i]) {
+            end += sprintf(end, "key %lld", (long long)ids[i]);
+        }
+        reader->key_offsets[i + 1] = (uint64_t)(end - reader->key_data);
+    }
+    *texts = (clp_columns_key_texts){.data = reader->key_data, .offsets = reader->key_offsets};
+    return CLP_COLUMNS_OK;
+}
+
 void clp_columns_get_stats(clp_columns_reader const* reader, clp_columns_stats* stats) {
     *stats = reader->stats;
 }
@@ -373,6 +414,8 @@ void clp_columns_get_stats(clp_columns_reader const* reader, clp_columns_stats* 
 void clp_columns_close(clp_columns_reader* reader) {
     if (NULL != reader) {
         release_reference(reader->shared);
+        free(reader->key_data);
+        free(reader->key_offsets);
         free(reader->text);
         free(reader);
     }

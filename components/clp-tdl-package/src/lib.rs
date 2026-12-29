@@ -1,5 +1,6 @@
 //! Spider TDL package `clp`, providing CLP compression and query tasks for Spider task executors.
 
+mod aggregator_map;
 mod columns;
 pub mod common;
 mod task;
@@ -70,6 +71,7 @@ spider_tdl::register_tdl_package! {
         task::query::clp_s_top_n_search_with_hit_ranges_task,
         task::query::count_timeline_task,
         task::query::aggregation::clp_s_aggregate_task,
+        task::query::grouping::clp_s_group_task,
         task::query::clp_s_extract_json_task,
         task::query::commit_timeline_task,
         task::query::launch_top_n_query_subtrees_task,

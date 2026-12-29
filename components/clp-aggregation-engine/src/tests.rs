@@ -4,6 +4,7 @@ mod memory_reader;
 mod oracle;
 mod random;
 
+use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -24,6 +25,7 @@ use crate::DataFusionEngine;
 use crate::Engine;
 use crate::EngineError;
 use crate::EngineOutput;
+use crate::GroupOutput;
 use crate::LoopEngine;
 use crate::ReadError;
 use crate::ReadErrorKind;
@@ -33,6 +35,9 @@ const COUNT: AggregateFunction = AggregateFunction::Count;
 const SUM: AggregateFunction = AggregateFunction::Sum;
 const MIN: AggregateFunction = AggregateFunction::Min;
 const MAX: AggregateFunction = AggregateFunction::Max;
+
+/// The keys and the values of groups.
+type Groups = BTreeMap<Vec<Option<i64>>, Vec<Option<i64>>>;
 
 /// Tables with a query.
 #[derive(Clone, Debug, Default)]
@@ -144,6 +149,57 @@ impl Case {
         is_supported_by_loop
     }
 
+    fn group_with_reader(
+        &self,
+        engine: &dyn Engine,
+        keys: &[usize],
+        failing_table: Option<usize>,
+    ) -> Result<GroupOutput, EngineError> {
+        let reader = Arc::new(Mutex::new(MemoryReader::new(self.clone(), failing_table)));
+        let shared: SharedTableReader = Arc::clone(&reader) as _;
+        let result = engine.group(keys, &self.aggregates, &shared);
+        let has_arrays = reader.lock().expect("the engine didn't panic").has_arrays();
+        assert!(!has_arrays, "an array outlives the engine");
+        result
+    }
+
+    /// Checks the groups of both engines with several batch sizes against the simple evaluation.
+    /// The loop may refuse what it doesn't support.
+    ///
+    /// # Returns
+    ///
+    /// The number of groups, or [`None`] if a sum overflows.
+    fn check_groups(&self, keys: &[usize]) -> Option<usize> {
+        let expected = oracle::group(self, keys);
+        let is_supported_by_loop = oracle::is_supported_by_loop(self);
+        for batch_rows in [1, 7, 100, 8192, 65_536] {
+            let batch_rows = NonZeroUsize::new(batch_rows).expect("it isn't 0");
+            for (engine, is_supported) in [
+                (
+                    Box::new(DataFusionEngine::new(Some(batch_rows))) as Box<dyn Engine>,
+                    true,
+                ),
+                (Box::new(LoopEngine::new(batch_rows)), is_supported_by_loop),
+            ] {
+                let actual = match self.group_with_reader(&*engine, keys, None) {
+                    Err(EngineError::Unsupported(_)) if !is_supported => continue,
+                    Err(EngineError::Overflow) => None,
+                    result => {
+                        let output = result.expect("it's supported");
+                        let num_rows_matched = output.stats.num_rows_matched;
+                        Some((to_groups(&output), num_rows_matched))
+                    }
+                };
+                assert_eq!(
+                    actual, expected,
+                    "batches of {batch_rows} rows, grouped by {keys:?}: {:?} {:?}",
+                    self.aggregates, self.conditions
+                );
+            }
+        }
+        expected.map(|(groups, _)| groups.len())
+    }
+
     fn check_result(
         &self,
         expected: Option<&(Vec<AggregateValue>, u64)>,
@@ -211,6 +267,101 @@ fn random_cases_equal_the_simple_evaluation() {
         num_with_nan,
     ] {
         assert!(NUM_CASES / 30 < count, "the cases are too uniform: {count}");
+    }
+}
+
+#[test]
+fn random_groups_equal_the_simple_evaluation() {
+    let mut num_overflows = 0;
+    let mut num_with_null = 0;
+    let mut num_with_null_sum = 0;
+    let mut max_num_groups = 0;
+    for seed in 0..3040 {
+        let (case, keys) = Random::new(3_000_000 + seed).groups(3000 <= seed);
+        match case.check_groups(&keys) {
+            None => num_overflows += 1,
+            Some(num_groups) => max_num_groups = max_num_groups.max(num_groups),
+        }
+        if let Some((groups, _)) = oracle::group(&case, &keys) {
+            num_with_null += u64::from(groups.keys().any(|key| key.contains(&None)));
+            num_with_null_sum += u64::from(groups.values().any(|values| values.contains(&None)));
+        }
+    }
+    println!(
+        "{num_overflows} overflows, {num_with_null} with NULL keys, {num_with_null_sum} with NULL \
+         sums, at most {max_num_groups} groups"
+    );
+    assert!(100 < num_overflows);
+    assert!(100 < num_with_null);
+    assert!(100 < num_with_null_sum);
+    assert!(8192 < max_num_groups);
+}
+
+#[test]
+fn groups_and_aggregates_after_each_other_do_not_affect_each_other() {
+    let mut case = Case::of_column(
+        ColumnType::Int64,
+        vec![None, Some(Values::Int64(vec![5, 5, 7]))],
+    );
+    case.columns.push(ColumnType::Int64);
+    for table in &mut case.tables {
+        table
+            .columns
+            .push(Some(Values::Int64(vec![1; table.num_rows])));
+    }
+    case.aggregates = vec![aggregate(COUNT, None), aggregate(SUM, Some(1))];
+    for keys in [vec![0], vec![1], vec![0, 1], vec![1, 0], vec![0]] {
+        assert!(case.check_groups(&keys).is_some());
+        case.check();
+    }
+}
+
+#[test]
+fn failed_read_is_never_a_group() {
+    for seed in 0..300 {
+        let (case, keys) = Random::new(4_000_000 + seed).groups(false);
+        for table in 0..=case.tables.len() {
+            let mut tables_before = case.clone();
+            tables_before.tables.truncate(table);
+            let has_overflow = oracle::group(&tables_before, &keys).is_none();
+            for engine in engines() {
+                match case.group_with_reader(&*engine, &keys, Some(table)) {
+                    Err(EngineError::Read(_)) => assert!(!has_overflow),
+                    Err(EngineError::Overflow) => assert!(has_overflow),
+                    Err(EngineError::Unsupported(_)) => {
+                        assert!(!oracle::is_supported_by_loop(&case));
+                    }
+                    result => panic!("{result:?}"),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unsupported_groups_are_errors() {
+    let mut case = Case::of_column(ColumnType::Int64, vec![Some(Values::Int64(vec![1]))]);
+    case.columns.push(ColumnType::Float64);
+    case.tables[0]
+        .columns
+        .push(Some(Values::Float64(vec![1.0])));
+    for (keys, function, column) in [
+        (vec![], COUNT, None),
+        (vec![1], COUNT, None),
+        (vec![2], COUNT, None),
+        (vec![0], SUM, None),
+        (vec![0], SUM, Some(1)),
+        (vec![0], MIN, Some(0)),
+        (vec![0], MAX, Some(0)),
+    ] {
+        case.aggregates = vec![aggregate(function, column)];
+        for engine in engines() {
+            let result = case.group_with_reader(&*engine, &keys, None);
+            assert!(
+                matches!(result, Err(EngineError::Unsupported(_))),
+                "{result:?}"
+            );
+        }
     }
 }
 
@@ -776,4 +927,26 @@ const fn compare(column: usize, comparison: Comparison, value: i64) -> Condition
         comparison,
         value,
     }
+}
+
+/// # Returns
+///
+/// The groups of `output`, each of which must be there once.
+fn to_groups(output: &GroupOutput) -> Groups {
+    let num_groups = output.keys[0].len();
+    assert!(
+        output
+            .keys
+            .iter()
+            .chain(&output.values)
+            .all(|column| num_groups == column.len())
+    );
+    let row = |columns: &[Vec<Option<i64>>], group: usize| -> Vec<_> {
+        columns.iter().map(|column| column[group]).collect()
+    };
+    let groups: Groups = (0..num_groups)
+        .map(|group| (row(&output.keys, group), row(&output.values, group)))
+        .collect();
+    assert_eq!(num_groups, groups.len(), "a group is there twice");
+    groups
 }

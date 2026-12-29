@@ -1,5 +1,6 @@
 //! An engine that is a plain loop over the values.
 
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::PoisonError;
 
@@ -16,11 +17,13 @@ use crate::Engine;
 use crate::EngineError;
 use crate::EngineOutput;
 use crate::EngineStats;
+use crate::GroupOutput;
 use crate::RawInstant;
 use crate::SharedTableReader;
 use crate::TableBatch;
 use crate::accumulate::SumOverflow;
 use crate::accumulate::add_integers;
+use crate::engine::check_groups;
 
 /// A plain loop over the values. It only supports 64-bit integers, including timestamps, and
 /// conditions without [`Condition::Not`].
@@ -92,6 +95,148 @@ impl Engine for LoopEngine {
                 aggregation_nanos: start.elapsed_nanos().saturating_sub(read_nanos),
             },
         })
+    }
+
+    fn group(
+        &self,
+        keys: &[usize],
+        aggregates: &[BoundAggregate],
+        reader: &SharedTableReader,
+    ) -> Result<GroupOutput, EngineError> {
+        let start = RawInstant::now();
+        let mut reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
+        check_groups(keys, aggregates, reader.columns())?;
+        let conditions = reader.conditions().to_vec();
+        for condition in conditions.iter().flatten() {
+            check_condition(condition, reader.columns())?;
+        }
+
+        let mut groups = Groups {
+            indices: HashMap::new(),
+            keys: vec![Vec::new(); keys.len()],
+            values: vec![Vec::new(); aggregates.len()],
+        };
+        let mut num_rows_matched = 0;
+        let mut read_nanos = 0;
+        loop {
+            let read_start = RawInstant::now();
+            let batch = reader.next_batch(self.max_batch_rows);
+            read_nanos += read_start.elapsed_nanos();
+            let Some(batch) = batch? else {
+                break;
+            };
+            let condition = conditions.get(batch.condition).ok_or_else(|| {
+                EngineError::Internal(format!("there is no condition {}", batch.condition))
+            })?;
+            num_rows_matched += groups.add(keys, aggregates, &batch, condition.as_ref())?;
+        }
+        drop(reader);
+
+        Ok(GroupOutput {
+            keys: groups.keys,
+            values: groups.values,
+            stats: EngineStats {
+                num_rows_matched,
+                filter_nanos: 0,
+                aggregation_nanos: start.elapsed_nanos().saturating_sub(read_nanos),
+            },
+        })
+    }
+}
+
+/// The groups of the rows so far.
+struct Groups {
+    indices: HashMap<Vec<Option<i64>>, usize>,
+
+    /// For each key, its value in each group.
+    keys: Vec<Vec<Option<i64>>>,
+
+    /// For each aggregate, its value in each group.
+    values: Vec<Vec<Option<i64>>>,
+}
+
+impl Groups {
+    /// Adds the matching rows of `batch`.
+    ///
+    /// # Returns
+    ///
+    /// The number of matching rows on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`EngineError::Overflow`] if a value leaves the range of [`i64`].
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`integers`]'s errors.
+    /// * [`select_rows`]'s errors.
+    fn add(
+        &mut self,
+        keys: &[usize],
+        aggregates: &[BoundAggregate],
+        batch: &TableBatch,
+        condition: Option<&Condition>,
+    ) -> Result<u64, EngineError> {
+        let columns = batch
+            .columns
+            .iter()
+            .map(|column| {
+                column
+                    .as_ref()
+                    .map(|column| integers(column.as_ref(), batch.num_rows))
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut num_rows_matched = 0;
+        let mut is_selected = [true; CHUNK_ROWS];
+        let mut key = vec![None; keys.len()];
+        for begin in (0..batch.num_rows).step_by(CHUNK_ROWS) {
+            let end = batch.num_rows.min(begin + CHUNK_ROWS);
+            let is_selected = &mut is_selected[..end - begin];
+            if let Some(condition) = condition {
+                select_rows(condition, &columns, begin, is_selected)?;
+            }
+            for row in (begin..end).filter(|row| is_selected[row - begin]) {
+                num_rows_matched += 1;
+                for (value, column) in key.iter_mut().zip(keys) {
+                    *value = columns[*column].map(|values| values[row]);
+                }
+                let group = if let Some(group) = self.indices.get(&key) {
+                    *group
+                } else {
+                    let group = self.indices.len();
+                    self.indices.insert(key.clone(), group);
+                    for (values, value) in self.keys.iter_mut().zip(&key) {
+                        values.push(*value);
+                    }
+                    for (values, aggregate) in self.values.iter_mut().zip(aggregates) {
+                        values.push((AggregateFunction::Count == aggregate.function).then_some(0));
+                    }
+                    group
+                };
+                for (values, BoundAggregate { function, column }) in
+                    self.values.iter_mut().zip(aggregates)
+                {
+                    let value = match column {
+                        None => Some(1),
+                        Some(column) => columns[*column].map(|values| {
+                            if AggregateFunction::Count == *function {
+                                1
+                            } else {
+                                values[row]
+                            }
+                        }),
+                    };
+                    if let Some(value) = value {
+                        let sum = values[group].unwrap_or_default().checked_add(value);
+                        values[group] = Some(sum.ok_or(EngineError::Overflow)?);
+                    }
+                }
+            }
+        }
+        Ok(num_rows_matched)
     }
 }
 

@@ -31,6 +31,7 @@ use query_coordinator::job_handle::aggregation::AggregationReport;
 use query_coordinator::job_handle::aggregation::AggregationRequest;
 use query_coordinator::job_handle::aggregation::AggregationRunner;
 use query_coordinator::job_handle::aggregation::Error;
+use query_coordinator::job_handle::grouping::RawGroups;
 use query_coordinator::raw_clock::RawInstant;
 use serde::Deserialize;
 use serde::Serialize;
@@ -179,6 +180,15 @@ struct StdinRequest {
     aggregates: Vec<String>,
 
     #[serde(default)]
+    group_by: Vec<String>,
+
+    #[serde(default)]
+    order_by: Option<String>,
+
+    #[serde(default)]
+    limit: Option<NonZeroU64>,
+
+    #[serde(default)]
     query: Option<NonEmptyString>,
 
     #[serde(default)]
@@ -191,7 +201,7 @@ struct StdinRequest {
     ignore_case: bool,
 
     #[serde(default)]
-    engine: AggregationEngine,
+    engine: Option<AggregationEngine>,
 
     #[serde(default)]
     row_filter: RowFilter,
@@ -207,13 +217,31 @@ impl StdinRequest {
     ///
     /// # Errors
     ///
+    /// ## Returned directly
+    ///
+    /// * [`anyhow::Error`] if the request has groups, or an order or a limit without groups.
+    ///
     /// ## Forwarded from calls
     ///
     /// * [`check_num_aggregates`]'s errors.
+    /// * [`RawGroups::parse`]'s errors.
     /// * [`str::parse`]'s errors.
     /// * [`TimeRange::new`]'s errors.
     fn into_aggregation(self, options: &ServeOptions) -> anyhow::Result<AggregationRequest> {
         check_num_aggregates(self.aggregates.len())?;
+        let groups = RawGroups {
+            group_by: &self.group_by,
+            aggregates: &self.aggregates,
+            order_by: self.order_by.as_deref(),
+        };
+        if groups.is_grouping() {
+            groups.parse()?;
+            anyhow::bail!("this version of Spider can't combine the groups of archives");
+        }
+        anyhow::ensure!(
+            self.order_by.is_none() && self.limit.is_none(),
+            "only a query with groups can have an order or a limit"
+        );
         Ok(AggregationRequest {
             dataset: options.answer.dataset.clone(),
             aggregates: self
@@ -226,7 +254,7 @@ impl StdinRequest {
                 .unwrap_or_else(|| NonEmptyString::from_static_str("*")),
             time_range: TimeRange::new(self.begin_ts, self.end_ts)?,
             ignore_case: self.ignore_case,
-            engine: self.engine,
+            engine: self.engine.unwrap_or_default(),
             row_filter: self.row_filter,
             timeout_secs: self.timeout_secs.or(options.timeout_secs),
         })

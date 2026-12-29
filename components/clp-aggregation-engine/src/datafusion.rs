@@ -57,10 +57,12 @@ use crate::Engine;
 use crate::EngineError;
 use crate::EngineOutput;
 use crate::EngineStats;
+use crate::GroupOutput;
 use crate::RawInstant;
 use crate::ReadError;
 use crate::SharedTableReader;
 use crate::accumulate::SumOverflow;
+use crate::engine::check_groups;
 
 /// Filters and aggregates with `DataFusion`'s operators, on the calling thread.
 #[derive(Clone, Copy, Debug)]
@@ -78,20 +80,31 @@ impl DataFusionEngine {
     pub const fn new(max_batch_rows: Option<NonZeroUsize>) -> Self {
         Self { max_batch_rows }
     }
-}
 
-impl Default for DataFusionEngine {
-    fn default() -> Self {
-        Self::new(None)
-    }
-}
-
-impl Engine for DataFusionEngine {
-    fn aggregate(
+    /// Runs the plan that groups the rows of `reader` by `keys`, unless there are none, and
+    /// aggregates them.
+    ///
+    /// # Returns
+    ///
+    /// The rows of the result, which have the keys and then the aggregates, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`EngineError::Read`] if the reader fails.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Plan::new`]'s errors.
+    /// * [`Plan::with_scan`]'s errors.
+    /// * [`Plan::run`]'s errors.
+    fn run(
         &self,
+        keys: &[usize],
         aggregates: &[BoundAggregate],
         reader: &SharedTableReader,
-    ) -> Result<EngineOutput, EngineError> {
+    ) -> Result<(Vec<RecordBatch>, EngineStats), EngineError> {
         const MAX_BATCH_ROWS: NonZeroUsize = NonZeroUsize::new(65_536).expect("it isn't 0");
 
         let start = RawInstant::now();
@@ -102,7 +115,8 @@ impl Engine for DataFusionEngine {
         };
         let max_batch_rows = self.max_batch_rows.unwrap_or(MAX_BATCH_ROWS);
         let last_plan = LAST_PLAN.take().filter(|plan| {
-            aggregates == plan.aggregates
+            keys == plan.keys
+                && aggregates == plan.aggregates
                 && columns == plan.columns
                 && conditions == plan.conditions
         });
@@ -111,18 +125,19 @@ impl Engine for DataFusionEngine {
             plan.with_scan(scan)?
         } else {
             let scan = Scan::new(Arc::clone(reader), &columns, &conditions, max_batch_rows);
-            Plan::new(aggregates.to_vec(), columns, conditions, scan)?
+            Plan::new(
+                keys.to_vec(),
+                aggregates.to_vec(),
+                columns,
+                conditions,
+                scan,
+            )?
         };
         let scan = &plan.scan;
-        let row = plan.run()?;
+        let rows = plan.run()?;
         if let Some(error) = scan.take_error() {
             return Err(error.into());
         }
-        let values = row
-            .columns()
-            .iter()
-            .map(|column| read_value(column.as_ref()))
-            .collect::<Result<_, _>>()?;
 
         let num_rows_read = scan.num_rows();
         let read_nanos = scan.read_nanos();
@@ -141,15 +156,71 @@ impl Engine for DataFusionEngine {
                 )
             });
         LAST_PLAN.set(Some(plan));
-        Ok(EngineOutput {
-            values,
-            stats: EngineStats {
+        Ok((
+            rows,
+            EngineStats {
                 num_rows_matched,
                 filter_nanos,
                 aggregation_nanos: total_nanos
                     .saturating_sub(read_nanos)
                     .saturating_sub(filter_nanos),
             },
+        ))
+    }
+}
+
+impl Default for DataFusionEngine {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl Engine for DataFusionEngine {
+    fn aggregate(
+        &self,
+        aggregates: &[BoundAggregate],
+        reader: &SharedTableReader,
+    ) -> Result<EngineOutput, EngineError> {
+        let (rows, stats) = self.run(&[], aggregates, reader)?;
+        let [row] = rows.as_slice() else {
+            return Err(not_one_row());
+        };
+        if 1 != row.num_rows() {
+            return Err(not_one_row());
+        }
+        Ok(EngineOutput {
+            values: row
+                .columns()
+                .iter()
+                .map(|column| read_value(column.as_ref()))
+                .collect::<Result<_, _>>()?,
+            stats,
+        })
+    }
+
+    fn group(
+        &self,
+        keys: &[usize],
+        aggregates: &[BoundAggregate],
+        reader: &SharedTableReader,
+    ) -> Result<GroupOutput, EngineError> {
+        check_groups(
+            keys,
+            aggregates,
+            reader
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .columns(),
+        )?;
+        let (rows, stats) = self.run(keys, aggregates, reader)?;
+        let mut columns = (0..keys.len() + aggregates.len())
+            .map(|index| read_integers(&rows, index))
+            .collect::<Result<Vec<_>, _>>()?;
+        let values = columns.split_off(keys.len());
+        Ok(GroupOutput {
+            keys: columns,
+            values,
+            stats,
         })
     }
 }
@@ -163,6 +234,7 @@ thread_local! {
 
 /// A scan, a filter unless every row matches, and an aggregation.
 struct Plan {
+    keys: Vec<usize>,
     aggregates: Vec<BoundAggregate>,
     columns: Vec<ColumnType>,
     conditions: Vec<Option<Condition>>,
@@ -176,7 +248,8 @@ impl Plan {
     ///
     /// # Returns
     ///
-    /// The plan that computes `aggregates` over the matching rows of `scan` on success.
+    /// The plan that computes `aggregates` over the matching rows of `scan` on success, for each
+    /// group of `keys` unless there are none.
     ///
     /// # Errors
     ///
@@ -186,6 +259,7 @@ impl Plan {
     /// * [`create_filter`]'s errors.
     /// * Errors of `DataFusion`, as [`EngineError`].
     fn new(
+        keys: Vec<usize>,
         aggregates: Vec<BoundAggregate>,
         columns: Vec<ColumnType>,
         conditions: Vec<Option<Condition>>,
@@ -206,6 +280,7 @@ impl Plan {
             let mut aggregated_columns: Vec<_> = aggregates
                 .iter()
                 .filter_map(|aggregate| aggregate.column)
+                .chain(keys.iter().copied())
                 .collect();
             aggregated_columns.sort_unstable();
             aggregated_columns.dedup();
@@ -241,15 +316,31 @@ impl Plan {
             })
             .collect::<Result<Vec<_>, DataFusionError>>()?;
         let no_filters = vec![None; expressions.len()];
+        let group_by = if keys.is_empty() {
+            PhysicalGroupBy::default()
+        } else {
+            PhysicalGroupBy::new_single(
+                keys.iter()
+                    .enumerate()
+                    .map(|(index, column)| {
+                        (
+                            column_at(positions[*column], &schema),
+                            format!("key_{index}"),
+                        )
+                    })
+                    .collect(),
+            )
+        };
         let aggregation = AggregateExec::try_new(
             AggregateMode::Single,
-            PhysicalGroupBy::default(),
+            group_by,
             expressions,
             no_filters,
             source,
             schema,
         )?;
         Ok(Self {
+            keys,
             aggregates,
             columns,
             conditions,
@@ -298,19 +389,18 @@ impl Plan {
     ///
     /// # Returns
     ///
-    /// The only row of the result on success.
+    /// The rows of the result on success.
     ///
     /// # Errors
     ///
     /// ## Returned directly
     ///
-    /// * [`EngineError::Internal`] if the result doesn't have exactly one row, or if the plan would
-    ///   have to wait.
+    /// * [`EngineError::Internal`] if the plan would have to wait.
     ///
     /// ## Forwarded from calls
     ///
     /// * Errors of `DataFusion`, as [`EngineError`].
-    fn run(&self) -> Result<RecordBatch, EngineError> {
+    fn run(&self) -> Result<Vec<RecordBatch>, EngineError> {
         static CONTEXT: LazyLock<Arc<TaskContext>> = LazyLock::new(|| {
             let mut config = SessionConfig::new();
             config
@@ -323,17 +413,11 @@ impl Plan {
         let mut stream = self.aggregation.execute(0, Arc::clone(&CONTEXT))?;
         // The plan never waits, except when tokio's budget for the calling task runs out.
         tokio::task::coop::unconstrained(async {
-            let mut row = None;
+            let mut rows = Vec::new();
             while let Some(batch) = stream.next().await {
-                let batch = batch?;
-                if 1 != batch.num_rows() || row.is_some() {
-                    return Err(EngineError::Internal(
-                        "the aggregation didn't return exactly one row".to_owned(),
-                    ));
-                }
-                row = Some(batch);
+                rows.push(batch?);
             }
-            row.ok_or_else(|| EngineError::Internal("the aggregation returned no row".to_owned()))
+            Ok(rows)
         })
         .now_or_never()
         .unwrap_or_else(|| Err(EngineError::Internal("the plan waited".to_owned())))
@@ -591,6 +675,37 @@ fn read_value(column: &dyn Array) -> Result<AggregateValue, EngineError> {
         .ok_or_else(|| {
             EngineError::Internal(format!("an aggregate has the type {}", column.data_type()))
         })
+}
+
+/// # Returns
+///
+/// The values of a column of `rows` on success.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`EngineError::Internal`] if the column doesn't have integers.
+fn read_integers(rows: &[RecordBatch], index: usize) -> Result<Vec<Option<i64>>, EngineError> {
+    let mut values = Vec::with_capacity(rows.iter().map(RecordBatch::num_rows).sum());
+    for batch in rows {
+        let column = batch
+            .columns()
+            .get(index)
+            .and_then(|column| column.as_any().downcast_ref::<Int64Array>())
+            .ok_or_else(|| {
+                EngineError::Internal(format!("the column {index} of the groups isn't an integer"))
+            })?;
+        values.extend(column);
+    }
+    Ok(values)
+}
+
+/// # Returns
+///
+/// The error for an aggregation without groups that didn't return one row.
+fn not_one_row() -> EngineError {
+    EngineError::Internal("the aggregation didn't return exactly one row".to_owned())
 }
 
 /// # Returns

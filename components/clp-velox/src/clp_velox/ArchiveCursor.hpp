@@ -97,6 +97,10 @@ public:
         return m_column_readers.at(column_idx);
     }
 
+    [[nodiscard]] auto get_archive_reader() const -> clp_s::ArchiveReader& {
+        return *m_archive_reader;
+    }
+
 private:
     // Constructors
     explicit ArchiveCursor(clp_velox_stats& stats) : m_stats{&stats} {}

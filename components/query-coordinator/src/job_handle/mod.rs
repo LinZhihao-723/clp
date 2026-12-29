@@ -12,3 +12,4 @@ pub(crate) use self::handle::JobHandleContext;
 pub use self::handle::JobPlan;
 pub(crate) use self::handle::SpiderOption;
 pub use self::query::aggregation;
+pub use self::query::grouping;

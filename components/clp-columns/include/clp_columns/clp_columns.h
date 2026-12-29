@@ -12,7 +12,7 @@ extern "C" {
     #define CLP_COLUMNS_NOEXCEPT
 #endif
 
-#define CLP_COLUMNS_ABI_VERSION 1
+#define CLP_COLUMNS_ABI_VERSION 2
 
 /* Status codes. Only CLP_COLUMNS_OK means that the outputs are valid. Those that clp_velox.h has
    too have the same number there. */
@@ -44,6 +44,9 @@ extern "C" {
 #define CLP_COLUMNS_COLUMN_FLOAT64 1   /* Float64 */
 #define CLP_COLUMNS_COLUMN_TIMESTAMP 2 /* Int64, in Unix epoch nanoseconds */
 #define CLP_COLUMNS_COLUMN_BOOLEAN 3   /* UInt8, 0 or 1 */
+/* Int64, an ID for the string of each row, whose text clp_columns_get_key_texts returns. Equal
+   strings of an archive have equal IDs. */
+#define CLP_COLUMNS_COLUMN_STRING_KEY 5
 
 /* clp_columns_request.flags */
 #define CLP_COLUMNS_HAS_BEGIN 1u
@@ -181,6 +184,13 @@ typedef struct clp_columns_batch {
     uint64_t condition; /* index into clp_columns_layout.conditions; the rows aren't filtered yet */
 } clp_columns_batch;
 
+/* The text of the i-th ID is data[offsets[i]] to data[offsets[i + 1] - 1], without a terminating
+   zero. It may contain any bytes. */
+typedef struct clp_columns_key_texts {
+    char const* data;
+    uint64_t const* offsets;
+} clp_columns_key_texts;
+
 typedef struct clp_columns_stats {
     uint64_t num_schemas_matched;
     uint64_t num_schemas_scanned; /* tables that were read */
@@ -241,6 +251,16 @@ CLP_COLUMNS_API int32_t clp_columns_next_batch(
         clp_columns_batch* batch,
         struct ArrowArray* columns,
         uint64_t num_columns,
+        clp_columns_error* error
+) CLP_COLUMNS_NOEXCEPT;
+
+/* Looks up the texts of IDs that arrays of CLP_COLUMNS_COLUMN_STRING_KEY had. On success, *texts is
+   valid until the next call for this reader or until it is closed. error may be NULL. */
+CLP_COLUMNS_API int32_t clp_columns_get_key_texts(
+        clp_columns_reader* reader,
+        int64_t const* ids,
+        uint64_t num_ids,
+        clp_columns_key_texts* texts,
         clp_columns_error* error
 ) CLP_COLUMNS_NOEXCEPT;
 

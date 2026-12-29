@@ -92,6 +92,8 @@ add_library(
     src/clp_columns/guard.hpp
     src/clp_columns/runtime.cpp
     src/clp_columns/runtime.hpp
+    src/clp_columns/StringKeys.cpp
+    src/clp_columns/StringKeys.hpp
 )
 target_compile_options(clp_columns PRIVATE -Wall -Wextra -Wpedantic)
 target_include_directories(

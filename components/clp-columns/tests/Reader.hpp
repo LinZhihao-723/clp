@@ -57,6 +57,14 @@ public:
      */
     [[nodiscard]] auto next_into(uint64_t max_rows, std::span<ArrowArray> arrays) -> Status;
 
+    /**
+     * @param ids
+     * @param texts Returns the texts of the IDs.
+     * @return The call's status.
+     */
+    [[nodiscard]] auto
+    get_key_texts(std::span<int64_t const> ids, std::vector<std::string>& texts) -> Status;
+
     auto release() -> void;
 
     auto close() -> void;
