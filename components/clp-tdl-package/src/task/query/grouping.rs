@@ -4,6 +4,7 @@ use anyhow::Context;
 use clp_aggregation_engine::DataFusionEngine;
 use clp_aggregation_engine::Engine;
 use clp_aggregation_engine::LoopEngine;
+use clp_aggregation_engine::RawInstant;
 use clp_rust_utils::archive::ArchiveUuid;
 use clp_rust_utils::clp_config::package::config::ArchiveOutputStorage;
 use clp_rust_utils::clp_config::package::config::SpiderTaskExecutorConfig;
@@ -12,15 +13,18 @@ use clp_rust_utils::dataset::DatasetName;
 use clp_rust_utils::task_io::query::aggregation::AggregationEngine;
 use clp_rust_utils::task_io::query::grouping::Error;
 use clp_rust_utils::task_io::query::grouping::GroupPlan;
+use clp_rust_utils::task_io::query::grouping::MapDestination;
 use spider_tdl::TaskContext;
 use spider_tdl::task;
 
 use crate::aggregator_map::AggregatorMap;
-use crate::aggregator_map::MapSink;
 use crate::columns;
 use crate::columns::GroupRequest;
+use crate::common::clp_db_client;
 use crate::common::clp_home;
+use crate::common::runtime;
 use crate::common::spider_task_executor_config;
+use crate::task::query::group_maps_table::write_maps;
 use crate::task::utils::into_tdl_error;
 
 #[task(name = "query::clp_s_group")]
@@ -31,7 +35,6 @@ pub fn clp_s_group_task(
     archive_uuid: ArchiveUuid,
 ) -> Result<(), TdlError> {
     group_archive(
-        &ctx,
         &ctx,
         spider_task_executor_config(),
         &plan,
@@ -51,7 +54,7 @@ pub fn clp_s_group_task(
     .map_err(into_tdl_error)
 }
 
-/// Groups one archive with the query's engine and hands its maps to `sink`.
+/// Groups one archive with the query's engine and hands in its maps where the plan says.
 ///
 /// # Errors
 ///
@@ -67,10 +70,11 @@ pub fn clp_s_group_task(
 ///
 /// * [`columns::library`]'s errors.
 /// * [`columns::ColumnsLibrary::group_archive`]'s errors.
-/// * [`MapSink::set_aggregator_map`]'s errors.
-pub fn group_archive(
+/// * [`TaskContext::set_aggregator_map`]'s errors.
+/// * [`clp_db_client`]'s errors.
+/// * [`write_maps`]'s errors.
+pub(super) fn group_archive(
     ctx: &TaskContext,
-    sink: &dyn MapSink,
     config: &SpiderTaskExecutorConfig,
     plan: &GroupPlan,
     dataset: &DatasetName,
@@ -89,14 +93,25 @@ pub fn group_archive(
     );
     let query = &plan.query;
     let num_maps = query.maps().maps.len();
-    if num_maps != plan.aggregator_ids.len() {
+    if let MapDestination::Aggregators(ids) = &plan.destination
+        && num_maps != ids.len()
+    {
         return Err(Error::InvalidNumAggregators {
             expected: num_maps,
-            actual: plan.aggregator_ids.len(),
+            actual: ids.len(),
         }
         .into());
     }
 
+    tracing::info!(
+        job_id = % ctx.job_id(),
+        task_id = % ctx.task_id(),
+        task_instance_id = ctx.task_instance_id(),
+        dataset = % dataset,
+        archive_uuid = % archive_uuid,
+        engine = % query.engine(),
+        "CLP archive grouping task started."
+    );
     let archive_id = archive_uuid.to_string();
     let location = config
         .abs_archive_output_staging(clp_home())
@@ -120,9 +135,22 @@ pub fn group_archive(
         engine,
     )?;
     let num_pairs: usize = groups.maps.iter().map(AggregatorMap::len).sum();
-    let num_maps = groups.maps.len();
-    for (id, map) in plan.aggregator_ids.iter().zip(groups.maps) {
-        sink.set_aggregator_map(*id, map)?;
+    let hand_in_start = RawInstant::now();
+    match &plan.destination {
+        MapDestination::Aggregators(ids) => {
+            for (id, map) in ids.iter().zip(groups.maps) {
+                ctx.set_aggregator_map(*id, map)?;
+            }
+        }
+        MapDestination::Table => runtime().block_on(async {
+            write_maps(
+                clp_db_client().await?.pool(),
+                ctx.job_id(),
+                archive_uuid,
+                &groups.maps,
+            )
+            .await
+        })?,
     }
 
     let stats = groups.stats;
@@ -138,6 +166,7 @@ pub fn group_archive(
         num_groups = groups.num_groups,
         text_nanos = groups.text_nanos,
         map_nanos = groups.map_nanos,
+        hand_in_nanos = hand_in_start.elapsed_nanos(),
         num_schemas_matched = stats.num_schemas_matched,
         num_schemas_scanned = stats.num_schemas_scanned,
         num_rows_scanned = stats.num_rows_scanned,

@@ -182,11 +182,7 @@ impl AggregationQuery {
     ///
     /// * [`TaskGraph::new`]'s errors.
     /// * [`TaskGraph::insert_aggregator`]'s errors.
-    /// * [`TaskGraphInputBuilder::create_shared_input_payload`]'s errors.
-    /// * [`ValueTypeDescriptor::struct_from_name`]'s errors.
-    /// * [`TaskGraph::insert_task`]'s errors.
-    /// * [`TaskGraphInputBuilder::append_shared_task_input`]'s errors.
-    /// * [`TaskGraphInputBuilder::append_task_input`]'s errors.
+    /// * [`insert_archive_tasks`]'s errors.
     pub fn build_graph(
         &self,
         archives: &[SelectedArchive],
@@ -212,43 +208,15 @@ impl AggregationQuery {
             aggregator_ids,
         };
 
-        // Keep task names and positional input order in sync with the TDL package.
-        let mut inputs = TaskGraphInputBuilder::new();
-        let plan_input = inputs.create_shared_input_payload(&plan)?;
-        let mut dataset_inputs = HashMap::new();
-        for archive in archives {
-            graph.insert_task(TaskDescriptor {
-                tdl_context: TdlContext {
-                    package: "clp".to_owned(),
-                    task_func: "query::clp_s_aggregate".to_owned(),
-                },
-                execution_policy: Some(archive.execution_policy(max_num_retry)),
-                inputs: vec![
-                    DataTypeDescriptor::Value(ValueTypeDescriptor::struct_from_name(
-                        "AggregationPlan",
-                    )?),
-                    DataTypeDescriptor::Value(ValueTypeDescriptor::struct_from_name(
-                        "DatasetName",
-                    )?),
-                    DataTypeDescriptor::Value(ValueTypeDescriptor::struct_from_name(
-                        "NonEmptyString",
-                    )?),
-                ],
-                outputs: vec![],
-                input_sources: None,
-                wait_for: vec![],
-            })?;
-            let dataset_input = match dataset_inputs.entry(&archive.dataset) {
-                Entry::Occupied(entry) => *entry.get(),
-                Entry::Vacant(entry) => {
-                    *entry.insert(inputs.create_shared_input_payload(&archive.dataset)?)
-                }
-            };
-            inputs.append_shared_task_input(plan_input)?;
-            inputs.append_shared_task_input(dataset_input)?;
-            inputs.append_task_input(&archive.uuid)?;
-        }
-        Ok((plan, graph, inputs.build()))
+        let input = insert_archive_tasks(
+            &mut graph,
+            "query::clp_s_aggregate",
+            "AggregationPlan",
+            &plan,
+            archives,
+            max_num_retry,
+        )?;
+        Ok((plan, graph, input))
     }
 
     /// # Returns
@@ -618,6 +586,66 @@ struct UncheckedAggregationQuery {
 
     #[serde(default)]
     engine: AggregationEngine,
+}
+
+/// Inserts one task per archive, which gets the plan, the dataset and the archive's UUID.
+///
+/// # Type Parameters
+///
+/// * `PlanType` - The type of the plan.
+///
+/// # Returns
+///
+/// The task graph's positional input on success.
+///
+/// # Errors
+///
+/// ## Forwarded from calls
+///
+/// * [`TaskGraphInputBuilder::create_shared_input_payload`]'s errors.
+/// * [`ValueTypeDescriptor::struct_from_name`]'s errors.
+/// * [`TaskGraph::insert_task`]'s errors.
+/// * [`TaskGraphInputBuilder::append_shared_task_input`]'s errors.
+/// * [`TaskGraphInputBuilder::append_task_input`]'s errors.
+pub(super) fn insert_archive_tasks<PlanType: Serialize>(
+    graph: &mut TaskGraph,
+    task_func: &str,
+    plan_type_name: &str,
+    plan: &PlanType,
+    archives: &[SelectedArchive],
+    max_num_retry: u32,
+) -> Result<TaskGraphInput, Error> {
+    // Keep task names and positional input order in sync with the TDL package.
+    let mut inputs = TaskGraphInputBuilder::new();
+    let plan_input = inputs.create_shared_input_payload(plan)?;
+    let mut dataset_inputs = HashMap::new();
+    for archive in archives {
+        graph.insert_task(TaskDescriptor {
+            tdl_context: TdlContext {
+                package: "clp".to_owned(),
+                task_func: task_func.to_owned(),
+            },
+            execution_policy: Some(archive.execution_policy(max_num_retry)),
+            inputs: vec![
+                DataTypeDescriptor::Value(ValueTypeDescriptor::struct_from_name(plan_type_name)?),
+                DataTypeDescriptor::Value(ValueTypeDescriptor::struct_from_name("DatasetName")?),
+                DataTypeDescriptor::Value(ValueTypeDescriptor::struct_from_name("NonEmptyString")?),
+            ],
+            outputs: vec![],
+            input_sources: None,
+            wait_for: vec![],
+        })?;
+        let dataset_input = match dataset_inputs.entry(&archive.dataset) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => {
+                *entry.insert(inputs.create_shared_input_payload(&archive.dataset)?)
+            }
+        };
+        inputs.append_shared_task_input(plan_input)?;
+        inputs.append_shared_task_input(dataset_input)?;
+        inputs.append_task_input(&archive.uuid)?;
+    }
+    Ok(inputs.build())
 }
 
 #[cfg(test)]

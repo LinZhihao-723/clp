@@ -580,7 +580,7 @@ mod tests {
         ))?;
         inputs.append_serialize(&cutoff_timestamp_millisecs)?;
         inputs.append_serialize(&num_hits)?;
-        let (outputs, children, _) =
+        let (outputs, children, ..) =
             execute_task("query::finish_hit_batch_with_aggregators", inputs)?
                 .expect("the finisher succeeds")
                 .into_parts();

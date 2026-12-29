@@ -202,7 +202,6 @@ fn aggregate_archive(
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
     use std::fs;
     use std::path::Path;
     use std::path::PathBuf;
@@ -225,9 +224,11 @@ mod tests {
     use clp_rust_utils::task_io::query::grouping::GroupAggregate;
     use clp_rust_utils::task_io::query::grouping::GroupPlan;
     use clp_rust_utils::task_io::query::grouping::GroupQuery;
+    use clp_rust_utils::task_io::query::grouping::MapDestination;
     use clp_rust_utils::types::non_empty_string::ExpectedNonEmpty;
     use non_empty_string::NonEmptyString;
     use spider_core::task::AggregatorId;
+    use spider_core::task::AggregatorMap;
     use spider_core::task::AggregatorUpdateValue;
     use spider_core::task::AggregatorUpdates;
     use spider_core::task::TaskContext;
@@ -241,9 +242,6 @@ mod tests {
     use spider_tdl::TaskContextBuilder;
     use spider_tdl::TdlError;
 
-    use crate::aggregator_map::AggregatorMap;
-    use crate::aggregator_map::MapError;
-    use crate::aggregator_map::MapSink;
     use crate::task::query::grouping::group_archive;
     use crate::test_utils::build_columns_stub;
     use crate::test_utils::build_velox_stub;
@@ -458,22 +456,6 @@ mod tests {
         Ok(())
     }
 
-    /// Collects the maps of a task in the order of their keys.
-    #[derive(Default)]
-    struct CollectedMaps(RefCell<Vec<(AggregatorId, Vec<(Vec<u8>, i64)>)>>);
-
-    impl MapSink for CollectedMaps {
-        fn set_aggregator_map(&self, id: AggregatorId, map: AggregatorMap) -> Result<(), MapError> {
-            let mut pairs: Vec<_> = map
-                .iter()
-                .map(|(key, number)| (key.to_vec(), number))
-                .collect();
-            pairs.sort_unstable();
-            self.0.borrow_mut().push((id, pairs));
-            Ok(())
-        }
-    }
-
     #[test]
     #[cfg_attr(
         not(target_arch = "x86_64"),
@@ -493,76 +475,77 @@ mod tests {
         fs::write(archive_path()?, "condition\ntable 0 3 5,6,5 1,-2,3")?;
         let dataset = DatasetName::default();
         let archive_uuid = ARCHIVE_UUID.parse::<ArchiveUuid>()?;
-        let context = TaskContext::new(
-            JobId::random(),
-            TaskId::Index(0),
-            0,
-            ResourceGroupId::random(),
-            None,
-        )?;
         for engine in [AggregationEngine::DataFusion, AggregationEngine::Loop] {
-            let mut plan = GroupPlan {
-                query: GroupQuery::new(
-                    query(vec![Aggregate::CountAll])?.query().clone(),
-                    vec![NonEmptyString::from_static_str("g")],
-                    vec![GroupAggregate::Sum(NonEmptyString::from_static_str("x"))],
-                    None,
-                    None,
-                    engine,
-                )?,
-                aggregator_ids: vec![AggregatorId::new(4), AggregatorId::new(2)],
+            let plan = |raw_ids: &[u32]| -> anyhow::Result<GroupPlan> {
+                Ok(GroupPlan {
+                    query: GroupQuery::new(
+                        query(vec![Aggregate::CountAll])?.query().clone(),
+                        vec![NonEmptyString::from_static_str("g")],
+                        vec![GroupAggregate::Sum(NonEmptyString::from_static_str("x"))],
+                        None,
+                        None,
+                        engine,
+                    )?,
+                    destination: MapDestination::Aggregators(
+                        raw_ids.iter().copied().map(AggregatorId::new).collect(),
+                    ),
+                })
             };
-            let run = |plan: &GroupPlan| {
-                let maps = CollectedMaps::default();
+            let run = |plan: &GroupPlan| -> anyhow::Result<Vec<(AggregatorId, AggregatorMap)>> {
+                let (context, handle) = TaskContextBuilder::index(0).num_aggregators(5).build()?;
                 group_archive(
-                    &TaskContextBuilder::index(0).build()?.0,
-                    &maps,
+                    &context,
                     crate::common::spider_task_executor_config(),
                     plan,
                     &dataset,
                     archive_uuid,
-                )
-                .map(|()| maps.0.into_inner())
+                )?;
+                Ok(handle.aggregator_maps())
             };
-            let pairs = |numbers: [i64; 2]| {
-                [b"key 5\0\x01".to_vec(), b"key 6\0\x01".to_vec()]
-                    .into_iter()
-                    .zip(numbers)
-                    .collect::<Vec<_>>()
+            let map = |numbers: [i64; 2]| -> anyhow::Result<AggregatorMap> {
+                let mut map = AggregatorMap::default();
+                map.add(b"key 5\0\x01", numbers[0])?;
+                map.add(b"key 6\0\x01", numbers[1])?;
+                Ok(map)
             };
             assert_eq!(
-                run(&plan)?,
+                run(&plan(&[4, 2])?)?,
                 [
-                    (AggregatorId::new(4), pairs([4, -2])),
-                    (AggregatorId::new(2), pairs([2, 1])),
+                    (AggregatorId::new(2), map([2, 1])?),
+                    (AggregatorId::new(4), map([4, -2])?),
                 ]
             );
-
-            let mut inputs = TaskInputsSerializer::new();
-            inputs.append_serialize(&plan)?;
-            inputs.append_serialize(&dataset)?;
-            inputs.append_serialize(&archive_uuid)?;
-            let error = crate::__SPIDER_TDL_REGISTRY
-                .get("query::clp_s_group")
-                .expect("the task must be registered")
-                .execute_raw(&rmp_serde::to_vec(&context)?, &inputs.release())
-                .err()
-                .expect("Spider doesn't take maps yet");
-            let error: TdlError = rmp_serde::from_slice(&error)?;
-            assert!(
-                error
-                    .to_string()
-                    .contains("doesn't have aggregators of maps"),
-                "{error}"
-            );
-
-            plan.aggregator_ids.pop();
             assert_eq!(
-                run(&plan)
+                run(&plan(&[4])?)
                     .expect_err("an aggregator is missing")
                     .to_string(),
                 "the plan has 1 aggregators for 2 maps"
             );
+
+            let mut inputs = TaskInputsSerializer::new();
+            inputs.append_serialize(&plan(&[4, 2])?)?;
+            inputs.append_serialize(&dataset)?;
+            inputs.append_serialize(&archive_uuid)?;
+            let inputs = inputs.release();
+            for (num_aggregators, is_ok) in [(5, true), (4, false)] {
+                let context = TaskContext::new(
+                    JobId::random(),
+                    TaskId::Index(0),
+                    0,
+                    ResourceGroupId::random(),
+                    None,
+                )?
+                .with_num_aggregators(num_aggregators)?;
+                let result = crate::__SPIDER_TDL_REGISTRY
+                    .get("query::clp_s_group")
+                    .expect("the task must be registered")
+                    .execute_raw(&rmp_serde::to_vec(&context)?, &inputs);
+                assert_eq!(result.is_ok(), is_ok);
+                if let Ok(outcome) = result {
+                    let outcome = ExecutionSuccessOutcome::from_wire(outcome)?;
+                    assert!(!outcome.serialized_aggregator_maps().is_empty());
+                }
+            }
         }
         Ok(())
     }

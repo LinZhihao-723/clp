@@ -24,6 +24,7 @@ pub mod aggregation;
 mod archive_input;
 mod commit;
 mod extract;
+mod group_maps_table;
 pub mod grouping;
 mod results_cache;
 mod search;

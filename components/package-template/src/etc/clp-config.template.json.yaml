@@ -58,6 +58,8 @@ telemetry:
 ##  port: 50051
 ##  storage:
 ##    log_level: "INFO"
+##    map_aggregator:
+##      memory_limit_mib: 512
 ##  scheduler:
 ##    log_level: "INFO"
 ##    policy: "resource_group_round_robin"

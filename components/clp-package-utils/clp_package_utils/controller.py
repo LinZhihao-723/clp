@@ -309,6 +309,9 @@ class BaseController(ABC):
             "SPIDER_STORAGE_JOB_CACHE_TERMINATED_JOB_RETENTION_SEC": _str_or_none(
                 storage.job_cache_gc.terminated_job_retention_sec
             ),
+            "SPIDER_STORAGE_MAP_AGGREGATOR_MEMORY_LIMIT_MIB": str(
+                storage.map_aggregator.memory_limit_mib
+            ),
             "SPIDER_STORAGE_TASK_INSTANCE_POOL_EXECUTION_MANAGER_STALE_CUTOFF_SEC": _str_or_none(
                 storage.task_instance_pool.execution_manager_stale_cutoff_sec
             ),

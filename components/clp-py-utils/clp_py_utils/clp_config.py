@@ -812,6 +812,10 @@ class SpiderJobCacheGc(BaseModel):
     terminated_job_retention_sec: PositiveInt | None = None
 
 
+class SpiderMapAggregator(BaseModel):
+    memory_limit_mib: Annotated[int, Field(ge=8)] = 512
+
+
 class SpiderTaskInstancePool(BaseModel):
     execution_manager_stale_cutoff_sec: PositiveInt | None = None
     gc_interval_sec: PositiveInt | None = None
@@ -822,6 +826,7 @@ class SpiderStorage(BaseModel):
     log_level: LoggingLevelRust | None = None
     db_max_connections: PositiveInt | None = None
     job_cache_gc: SpiderJobCacheGc = SpiderJobCacheGc()
+    map_aggregator: SpiderMapAggregator = SpiderMapAggregator()
     task_instance_pool: SpiderTaskInstancePool = SpiderTaskInstancePool()
 
 

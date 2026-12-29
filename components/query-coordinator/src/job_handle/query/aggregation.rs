@@ -32,21 +32,33 @@ use clp_rust_utils::task_io::query::aggregation::AggregateValue;
 use clp_rust_utils::task_io::query::aggregation::AggregationEngine;
 use clp_rust_utils::task_io::query::aggregation::AggregationQuery;
 use clp_rust_utils::task_io::query::aggregation::RowFilter;
+use clp_rust_utils::task_io::query::grouping::GroupQuery;
+use clp_rust_utils::task_io::query::grouping::MapDestination;
 use non_empty_string::NonEmptyString;
 use spider_client::SpiderClient;
 use spider_core::task::AggregatorId;
 use spider_core::task::AggregatorValue;
+use spider_core::task::TaskGraph;
 use spider_core::types::id::JobId as SpiderJobId;
 use spider_core::types::id::ResourceGroupId;
+use spider_core::types::io::TaskGraphInput;
 use spider_core::types::resource_group::ExternalResourceGroupCredentials;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Endpoint;
 
+use super::group_table::AggregatorMaps;
+use super::group_table::EmptyMaps;
+use super::group_table::GroupTable;
+use super::group_table::GroupTableError;
+use super::group_table::TableMaps;
+use super::group_table::read_group_table;
+use super::grouping::GroupRequest;
 use super::shared_table_archive_selector::ArchiveSelector;
 use crate::job_handle::ArchiveSelectionOptions;
 use crate::raw_clock::RawInstant;
 use crate::spider_job_submitter::JobOutcome;
 use crate::spider_job_submitter::SpiderJobSubmitter;
+use crate::spider_job_submitter::repeat_failed_read;
 
 /// An error running an aggregation.
 #[derive(Debug, thiserror::Error)]
@@ -56,6 +68,9 @@ pub enum Error {
 
     #[error(transparent)]
     Grouping(#[from] clp_rust_utils::task_io::query::grouping::Error),
+
+    #[error(transparent)]
+    GroupTable(#[from] GroupTableError),
 
     #[error(transparent)]
     InvalidColumn(#[from] ParseAggregateSpecError),
@@ -312,10 +327,26 @@ impl AggregationRequest {
     }
 }
 
+/// An aggregation with or without groups.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Request {
+    Values(AggregationRequest),
+    Groups(GroupRequest),
+}
+
+/// The result of a [`Request`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Output {
+    /// The final value of each aggregate, in the order of the request.
+    Values(Vec<AggregateResult>),
+
+    Groups(GroupTable),
+}
+
 /// How an aggregation went. The parts that it didn't reach are [`None`].
 #[derive(Debug)]
 pub struct AggregationReport {
-    pub result: Result<Vec<AggregateResult>, Error>,
+    pub result: Result<Output, Error>,
     pub spider_job_id: Option<SpiderJobId>,
     pub num_archives: Option<usize>,
     pub times: StepTimes,
@@ -344,7 +375,7 @@ pub struct StepTimes {
     /// From the start of the job until its end was noticed.
     pub run: Option<Duration>,
 
-    /// Reading the final values.
+    /// Reading the final values or the groups.
     pub read: Option<Duration>,
 
     /// The whole aggregation, whether it succeeded or not.
@@ -451,7 +482,7 @@ impl AggregationRunner {
     /// How the aggregation went.
     pub async fn run(
         &self,
-        request: &AggregationRequest,
+        request: &Request,
         interruption: &CancellationToken,
     ) -> AggregationReport {
         let start = RawInstant::now();
@@ -460,11 +491,22 @@ impl AggregationRunner {
             .map_or(0, |elapsed| -> u64 {
                 u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
             });
-        let stop = StopCondition::new(interruption, request.timeout_secs);
+        let timeout_secs = match request {
+            Request::Values(request) => request.timeout_secs,
+            Request::Groups(request) => request.timeout_secs,
+        };
+        let stop = StopCondition::new(interruption, timeout_secs);
         let mut progress = Progress::default();
-        let result = self
-            .run_steps(request, start_unix_millisecs, &stop, &mut progress)
-            .await;
+        let result = match request {
+            Request::Values(request) => self
+                .run_steps(request, start_unix_millisecs, &stop, &mut progress)
+                .await
+                .map(Output::Values),
+            Request::Groups(request) => self
+                .run_group_steps(request, start_unix_millisecs, &stop, &mut progress)
+                .await
+                .map(Output::Groups),
+        };
         AggregationReport {
             result,
             spider_job_id: progress.spider_job_id,
@@ -529,6 +571,94 @@ impl AggregationRunner {
             .zip(values)
             .map(|(aggregate, value)| AggregateResult { aggregate, value })
             .collect())
+    }
+
+    /// Runs the steps of [`Self::run`] for groups, and records in `progress` what they reach.
+    ///
+    /// # Returns
+    ///
+    /// The groups on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`StopCondition::guard`]'s errors, which include those of [`Self::resolve_groups`],
+    ///   [`Self::select`] and [`read_group_table`].
+    /// * [`GroupQuery::build_graph`]'s errors.
+    /// * [`run_graph`]'s errors.
+    async fn run_group_steps(
+        &self,
+        request: &GroupRequest,
+        start_unix_millisecs: u64,
+        stop: &StopCondition<'_>,
+        progress: &mut Progress,
+    ) -> Result<GroupTable, Error> {
+        let step_start = RawInstant::now();
+        let query = stop.guard(self.resolve_groups(request)).await?;
+        progress.times.resolve = Some(step_start.elapsed());
+
+        let step_start = RawInstant::now();
+        let archives = stop
+            .guard(self.select(query.query(), start_unix_millisecs))
+            .await?;
+        progress.times.select = Some(step_start.elapsed());
+        progress.num_archives = Some(archives.len());
+        if archives.is_empty() {
+            return read_group_table(&EmptyMaps, &query).await;
+        }
+
+        let step_start = RawInstant::now();
+        let (plan, graph, input) =
+            query.build_graph(request.merge, &archives, self.job_options.max_num_retry)?;
+        let spider_job_id = run_graph(
+            &self.spider_client,
+            self.resource_group_id,
+            &self.job_options,
+            step_start,
+            (&graph, &input),
+            stop,
+            progress,
+        )
+        .await?;
+
+        let step_start = RawInstant::now();
+        let table = match &plan.destination {
+            MapDestination::Aggregators(aggregator_ids) => {
+                let maps = AggregatorMaps {
+                    spider: &self.spider_client,
+                    spider_job_id,
+                    aggregator_ids,
+                };
+                stop.guard(read_group_table(&maps, &query)).await?
+            }
+            MapDestination::Table => {
+                let maps = TableMaps {
+                    pool: self.clp_db.pool(),
+                    spider_job_id,
+                };
+                stop.guard(read_group_table(&maps, &query)).await?
+            }
+        };
+        progress.times.read = Some(step_start.elapsed());
+        Ok(table)
+    }
+
+    /// Resolves the request to a query whose columns are known to exist.
+    ///
+    /// # Returns
+    ///
+    /// The query on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`ClpDbClient::acquire`]'s errors, as [`Error::Coordinator`].
+    /// * [`GroupRequest::resolve`]'s errors.
+    async fn resolve_groups(&self, request: &GroupRequest) -> Result<GroupQuery, Error> {
+        let mut connection = self.clp_db.acquire().await.map_err(crate::Error::from)?;
+        request.resolve(&mut connection).await
     }
 
     /// Resolves the request to a query whose columns have types.
@@ -640,7 +770,7 @@ impl AggregatorValueReader for SpiderClient {
         &self,
         spider_job_id: SpiderJobId,
     ) -> Result<Vec<(AggregatorId, AggregatorValue)>, crate::Error> {
-        Ok(self.get_job_aggregator_values(spider_job_id).await?)
+        Ok(repeat_failed_read(|| self.get_job_aggregator_values(spider_job_id)).await?)
     }
 }
 
@@ -788,17 +918,12 @@ pub(super) const fn stored_types(column_type: AggregateColumnType) -> &'static [
 ///
 /// # Errors
 ///
-/// ## Returned directly
-///
-/// * [`Error::JobFailed`] if the job failed.
-/// * [`Error::JobCancelled`] if the job was cancelled although `stop` doesn't hold.
-///
 /// ## Forwarded from calls
 ///
 /// * [`AggregationQuery::build_graph`]'s errors.
-/// * [`StopCondition::guard`]'s errors, which include those of [`SpiderJobSubmitter::submit_job`]
-///   and [`AggregatorValueReader::read_aggregator_values`].
-/// * [`run_to_completion`]'s errors.
+/// * [`run_graph`]'s errors.
+/// * [`StopCondition::guard`]'s errors, which include those of
+///   [`AggregatorValueReader::read_aggregator_values`].
 /// * [`AggregationPlan::final_values`]'s errors.
 ///
 /// [`AggregationPlan::final_values`]:
@@ -814,14 +939,65 @@ async fn run_job<SpiderType: SpiderJobSubmitter + AggregatorValueReader>(
 ) -> Result<Vec<AggregateValue>, Error> {
     let step_start = RawInstant::now();
     let (plan, graph, input) = query.build_graph(archives, options.max_num_retry)?;
-    let spider_job_id = stop
-        .guard(spider.submit_job(resource_group_id, &graph, &input))
+    let spider_job_id = run_graph(
+        spider,
+        resource_group_id,
+        options,
+        step_start,
+        (&graph, &input),
+        stop,
+        progress,
+    )
+    .await?;
+
+    let step_start = RawInstant::now();
+    let values = stop
+        .guard(spider.read_aggregator_values(spider_job_id))
         .await?;
-    progress.times.submit = Some(step_start.elapsed());
+    let values = plan.final_values(&values)?;
+    progress.times.read = Some(step_start.elapsed());
+    Ok(values)
+}
+
+/// Submits a task graph whose building began at `submit_start`, waits until its job has succeeded,
+/// and records in `progress` what it reaches.
+///
+/// # Type Parameters
+///
+/// * `SpiderType` - The type of the connection to Spider.
+///
+/// # Returns
+///
+/// The ID of the job on success.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`Error::JobFailed`] if the job failed.
+/// * [`Error::JobCancelled`] if the job was cancelled although `stop` doesn't hold.
+///
+/// ## Forwarded from calls
+///
+/// * [`StopCondition::guard`]'s errors, which include those of [`SpiderJobSubmitter::submit_job`].
+/// * [`run_to_completion`]'s errors.
+async fn run_graph<SpiderType: SpiderJobSubmitter>(
+    spider: &SpiderType,
+    resource_group_id: ResourceGroupId,
+    options: &JobOptions,
+    submit_start: RawInstant,
+    (graph, input): (&TaskGraph, &TaskGraphInput),
+    stop: &StopCondition<'_>,
+    progress: &mut Progress,
+) -> Result<SpiderJobId, Error> {
+    let spider_job_id = stop
+        .guard(spider.submit_job(resource_group_id, graph, input))
+        .await?;
+    progress.times.submit = Some(submit_start.elapsed());
     progress.spider_job_id = Some(spider_job_id);
     tracing::info!(
         spider_job_id = % spider_job_id,
-        num_archives = archives.len(),
+        num_tasks = graph.get_num_tasks(),
         "Submitted the aggregation to Spider."
     );
 
@@ -833,14 +1009,7 @@ async fn run_job<SpiderType: SpiderJobSubmitter + AggregatorValueReader>(
         JobOutcome::Failed { error_message } => return Err(Error::JobFailed { error_message }),
         JobOutcome::Cancelled => return Err(Error::JobCancelled),
     }
-
-    let step_start = RawInstant::now();
-    let values = stop
-        .guard(spider.read_aggregator_values(spider_job_id))
-        .await?;
-    let values = plan.final_values(&values)?;
-    progress.times.read = Some(step_start.elapsed());
-    Ok(values)
+    Ok(spider_job_id)
 }
 
 /// Starts a Spider job and waits until it has ended. Cancels it once `stop` holds, or if its state
@@ -1183,6 +1352,7 @@ mod tests {
     use clp_rust_utils::task_io::query::aggregation::AggregationEngine;
     use clp_rust_utils::task_io::query::aggregation::AggregationQuery;
     use clp_rust_utils::task_io::query::aggregation::RowFilter;
+    use clp_rust_utils::task_io::query::grouping::MapMerge;
     use clp_rust_utils::task_io::query::grouping::OrderBy;
     use clp_rust_utils::types::non_empty_string::ExpectedNonEmpty;
     use non_empty_string::NonEmptyString;
@@ -1704,6 +1874,8 @@ mod tests {
             time_range: TimeRange::default(),
             ignore_case: false,
             engine: AggregationEngine::DataFusion,
+            merge: MapMerge::default(),
+            timeout_secs: None,
         }
         .resolve(&mut MockClpDb::new())
         .await?;

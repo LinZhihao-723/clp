@@ -45,8 +45,9 @@ use libloading::os::unix::RTLD_LOCAL;
 use libloading::os::unix::RTLD_NOW;
 
 use crate::aggregator_map::AggregatorMap;
-use crate::aggregator_map::MapError;
+use crate::aggregator_map::AggregatorMapError;
 use crate::aggregator_map::append_key_part;
+use crate::aggregator_map::check_total;
 use crate::common::clp_home;
 use crate::velox::ArchiveAggregates;
 use crate::velox::ArchiveRequest;
@@ -104,7 +105,7 @@ pub enum AggregateError {
     InvalidGroups,
 
     #[error(transparent)]
-    Map(#[from] MapError),
+    Map(#[from] AggregatorMapError),
 }
 
 impl From<ReadError> for AggregateError {
@@ -520,7 +521,7 @@ impl KeyParts {
 /// ## Forwarded from calls
 ///
 /// * [`AggregatorMap::add`]'s errors.
-/// * [`AggregatorMap::check_total`]'s errors.
+/// * [`check_total`]'s errors.
 fn create_map(
     description: &GroupMap,
     output: &GroupOutput,
@@ -548,7 +549,7 @@ fn create_map(
         }
         map.add(&key, number)?;
     }
-    map.check_total()?;
+    check_total(&map)?;
     Ok(map)
 }
 
@@ -1369,6 +1370,7 @@ mod tests {
 
     use super::AggregateError;
     use super::AggregatorMap;
+    use super::AggregatorMapError;
     use super::ArchiveAggregates;
     use super::ArchiveGroups;
     use super::ArchiveRequest;
@@ -1377,7 +1379,6 @@ mod tests {
     use super::ColumnsLibrary;
     use super::GroupRequest;
     use super::LoadError;
-    use super::MapError;
     use crate::test_utils::build_columns_stub;
     use crate::velox::VeloxLibrary;
 
@@ -1658,7 +1659,7 @@ mod tests {
                 let content = format!("condition\ntable 0 2 5,6 {values}");
                 let error = group(&content, &sum, engine).expect_err("the total is too large");
                 assert!(
-                    matches!(error, AggregateError::Map(MapError::Overflow)),
+                    matches!(error, AggregateError::Map(AggregatorMapError::Overflow)),
                     "{error:?}"
                 );
             }

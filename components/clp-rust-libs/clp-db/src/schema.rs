@@ -5,6 +5,7 @@ use clp_rust_utils::job_config::COMPRESSION_JOBS_TABLE_NAME;
 use clp_rust_utils::job_config::CompressionJobStatus;
 use clp_rust_utils::job_config::QUERY_JOBS_TABLE_NAME;
 use clp_rust_utils::job_config::QueryJobStatus;
+use clp_rust_utils::task_io::query::grouping::GROUP_MAPS_TABLE_NAME;
 
 /// # Returns
 ///
@@ -156,16 +157,37 @@ pub fn create_query_jobs_table_statement(
     )
 }
 
+/// # Returns
+///
+/// The statement that creates the table of the archives' maps if it doesn't exist yet.
+pub fn create_group_maps_table_statement(
+    #[expect(unused_variables, reason = "the job table names aren't prefixed yet")]
+    tables: &MetadataTables,
+) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS `{GROUP_MAPS_TABLE_NAME}` (
+            `spider_id` BIGINT UNSIGNED NOT NULL,
+            `map_index` SMALLINT UNSIGNED NOT NULL,
+            `key` VARBINARY(1000) NOT NULL,
+            `archive_uuid` BINARY(16) NOT NULL,
+            `number` BIGINT NOT NULL,
+            PRIMARY KEY (`spider_id`, `map_index`, `key`, `archive_uuid`)
+        ) ENGINE=InnoDB ROW_FORMAT=DYNAMIC"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use clp_rust_utils::clp_config::package::config::Database;
     use clp_rust_utils::job_config::COMPRESSION_JOBS_TABLE_NAME;
     use clp_rust_utils::job_config::QUERY_JOBS_TABLE_NAME;
+    use clp_rust_utils::task_io::query::grouping::GROUP_MAPS_TABLE_NAME;
 
     use super::create_archives_table_statement;
     use super::create_column_metadata_table_statement;
     use super::create_compression_jobs_table_statement;
     use super::create_datasets_table_statement;
+    use super::create_group_maps_table_statement;
     use super::create_long_span_archives_table_statement;
     use super::create_query_jobs_table_statement;
 
@@ -190,6 +212,10 @@ mod tests {
             (
                 create_query_jobs_table_statement(&tables),
                 QUERY_JOBS_TABLE_NAME,
+            ),
+            (
+                create_group_maps_table_statement(&tables),
+                GROUP_MAPS_TABLE_NAME,
             ),
         ] {
             let header = format!("CREATE TABLE IF NOT EXISTS `{table_name}` (");

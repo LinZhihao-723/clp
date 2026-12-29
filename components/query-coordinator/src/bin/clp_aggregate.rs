@@ -23,6 +23,7 @@ use clp_rust_utils::task_io::query::aggregation::AggregateValue;
 use clp_rust_utils::task_io::query::aggregation::AggregationEngine;
 use clp_rust_utils::task_io::query::aggregation::MAX_NUM_AGGREGATES;
 use clp_rust_utils::task_io::query::aggregation::RowFilter;
+use clp_rust_utils::task_io::query::grouping::MapMerge;
 use clp_rust_utils::types::non_empty_string::ExpectedNonEmpty;
 use non_empty_string::NonEmptyString;
 use query_coordinator::job_handle::aggregation::AggregateResult;
@@ -31,6 +32,11 @@ use query_coordinator::job_handle::aggregation::AggregationReport;
 use query_coordinator::job_handle::aggregation::AggregationRequest;
 use query_coordinator::job_handle::aggregation::AggregationRunner;
 use query_coordinator::job_handle::aggregation::Error;
+use query_coordinator::job_handle::aggregation::Output;
+use query_coordinator::job_handle::aggregation::Request;
+use query_coordinator::job_handle::group_table::GroupColumn;
+use query_coordinator::job_handle::group_table::GroupValue;
+use query_coordinator::job_handle::grouping::GroupRequest;
 use query_coordinator::job_handle::grouping::RawGroups;
 use query_coordinator::raw_clock::RawInstant;
 use serde::Deserialize;
@@ -207,7 +213,27 @@ struct StdinRequest {
     row_filter: RowFilter,
 
     #[serde(default)]
+    result: Option<ResultField>,
+
+    #[serde(default)]
+    merge: Option<MergeField>,
+
+    #[serde(default)]
     timeout_secs: Option<NonZeroU64>,
+}
+
+/// What the job of a request with groups leaves behind.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ResultField {
+    AllPairs,
+}
+
+/// What combines the groups of the archives.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MergeField {
+    Direct,
 }
 
 impl StdinRequest {
@@ -219,7 +245,9 @@ impl StdinRequest {
     ///
     /// ## Returned directly
     ///
-    /// * [`anyhow::Error`] if the request has groups, or an order or a limit without groups.
+    /// * [`anyhow::Error`] if the request has fields that only make sense with groups or without
+    ///   them, but not the other way around, or a result although no aggregator combines the
+    ///   groups.
     ///
     /// ## Forwarded from calls
     ///
@@ -227,37 +255,63 @@ impl StdinRequest {
     /// * [`RawGroups::parse`]'s errors.
     /// * [`str::parse`]'s errors.
     /// * [`TimeRange::new`]'s errors.
-    fn into_aggregation(self, options: &ServeOptions) -> anyhow::Result<AggregationRequest> {
+    fn into_aggregation(self, options: &ServeOptions) -> anyhow::Result<Request> {
         check_num_aggregates(self.aggregates.len())?;
         let groups = RawGroups {
             group_by: &self.group_by,
             aggregates: &self.aggregates,
             order_by: self.order_by.as_deref(),
         };
+        let query_string = self
+            .query
+            .unwrap_or_else(|| NonEmptyString::from_static_str("*"));
+        let time_range = TimeRange::new(self.begin_ts, self.end_ts)?;
+        let timeout_secs = self.timeout_secs.or(options.timeout_secs);
         if groups.is_grouping() {
-            groups.parse()?;
-            anyhow::bail!("this version of Spider can't combine the groups of archives");
+            anyhow::ensure!(
+                RowFilter::default() == self.row_filter,
+                "a query with groups can't have another row filter"
+            );
+            return Ok(Request::Groups(GroupRequest {
+                dataset: options.answer.dataset.clone(),
+                groups: groups.parse()?,
+                limit: self.limit,
+                query_string,
+                time_range,
+                ignore_case: self.ignore_case,
+                engine: self.engine.unwrap_or(AggregationEngine::DataFusion),
+                merge: match (self.merge, self.result) {
+                    (None, None) => MapMerge::Aggregators,
+                    (None, Some(ResultField::AllPairs)) => MapMerge::AggregatorsOfAllPairs,
+                    (Some(MergeField::Direct), None) => MapMerge::Table,
+                    (Some(MergeField::Direct), Some(_)) => {
+                        anyhow::bail!("only aggregators can leave behind a result")
+                    }
+                },
+                timeout_secs,
+            }));
         }
         anyhow::ensure!(
-            self.order_by.is_none() && self.limit.is_none(),
-            "only a query with groups can have an order or a limit"
+            self.order_by.is_none()
+                && self.limit.is_none()
+                && self.result.is_none()
+                && self.merge.is_none(),
+            "only a query with groups can have an order, a limit, a result or a merge"
         );
-        Ok(AggregationRequest {
+        Ok(Request::Values(AggregationRequest {
             dataset: options.answer.dataset.clone(),
             aggregates: self
                 .aggregates
                 .iter()
                 .map(|aggregate| aggregate.parse())
                 .collect::<Result<_, _>>()?,
-            query_string: self
-                .query
-                .unwrap_or_else(|| NonEmptyString::from_static_str("*")),
-            time_range: TimeRange::new(self.begin_ts, self.end_ts)?,
+            query_string,
+            time_range,
             ignore_case: self.ignore_case,
             engine: self.engine.unwrap_or_default(),
             row_filter: self.row_filter,
-            timeout_secs: self.timeout_secs.or(options.timeout_secs),
-        })
+            timeout_secs,
+        }))
     }
 }
 
@@ -289,7 +343,7 @@ impl ServeOptions {
     /// ## Forwarded from values
     ///
     /// * The error of `lines`, if the input can't be read.
-    async fn serve<RunType: AsyncFn(AggregationRequest) -> AggregationReport, OutputType: Write>(
+    async fn serve<RunType: AsyncFn(Request) -> AggregationReport, OutputType: Write>(
         &self,
         run: RunType,
         mut lines: mpsc::Receiver<std::io::Result<Vec<u8>>>,
@@ -356,6 +410,12 @@ struct Answer {
     #[serde(skip_serializing_if = "Option::is_none")]
     results: Option<Vec<AnswerResult>>,
 
+    #[serde(skip_serializing_if = "Option::is_none")]
+    columns: Option<Vec<GroupColumn>>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rows: Option<Vec<Vec<GroupValue>>>,
+
     times_us: AnswerTimes,
     poll_interval_ms: NonZeroU64,
     start_unix_ms: Option<u64>,
@@ -369,13 +429,23 @@ impl Answer {
     ///
     /// The answer for an aggregation that ran.
     fn from_report(options: &AnswerOptions, report: AggregationReport) -> Self {
-        let (status, error, results) = match report.result {
-            Ok(results) => (
-                Status::Succeeded,
-                None,
-                Some(results.into_iter().map(AnswerResult::from).collect()),
-            ),
-            Err(error) => (Status::from(&error), Some(error.to_string()), None),
+        let mut results = None;
+        let mut columns = None;
+        let mut rows = None;
+        let (status, error) = match report.result {
+            Ok(output) => {
+                match output {
+                    Output::Values(values) => {
+                        results = Some(values.into_iter().map(AnswerResult::from).collect());
+                    }
+                    Output::Groups(table) => {
+                        columns = Some(table.columns);
+                        rows = Some(table.rows);
+                    }
+                }
+                (Status::Succeeded, None)
+            }
+            Err(error) => (Status::from(&error), Some(error.to_string())),
         };
         let times = report.times;
         Self {
@@ -386,6 +456,8 @@ impl Answer {
             dataset: options.dataset.clone(),
             num_archives: report.num_archives,
             results,
+            columns,
+            rows,
             times_us: AnswerTimes {
                 connect: options.connect.map(to_micros),
                 resolve: times.resolve.map(to_micros),
@@ -423,6 +495,8 @@ impl Answer {
             dataset: options.dataset.clone(),
             num_archives: None,
             results: None,
+            columns: None,
+            rows: None,
             times_us: AnswerTimes {
                 connect: options.connect.map(to_micros),
                 ..AnswerTimes::default()
@@ -599,7 +673,7 @@ async fn main() -> anyhow::Result<ExitCode> {
     answer_options.connect = Some(connect_start.elapsed());
 
     let outcome = if let Some(request) = request {
-        let report = runner.run(&request, &interruption).await;
+        let report = runner.run(&Request::Values(request), &interruption).await;
         let answer = Answer::from_report(&answer_options, report);
         write_line(&mut output, &answer)?;
         Outcome::from(answer.status)
@@ -726,13 +800,24 @@ mod tests {
     use clp_rust_utils::task_io::query::aggregation::AggregateValue;
     use clp_rust_utils::task_io::query::aggregation::AggregationEngine;
     use clp_rust_utils::task_io::query::aggregation::RowFilter;
+    use clp_rust_utils::task_io::query::grouping::GroupAggregate;
+    use clp_rust_utils::task_io::query::grouping::MapMerge;
+    use clp_rust_utils::task_io::query::grouping::OrderBy;
     use clp_rust_utils::types::non_empty_string::ExpectedNonEmpty;
     use non_empty_string::NonEmptyString;
     use query_coordinator::job_handle::aggregation::AggregateResult;
     use query_coordinator::job_handle::aggregation::AggregationReport;
     use query_coordinator::job_handle::aggregation::AggregationRequest;
     use query_coordinator::job_handle::aggregation::Error;
+    use query_coordinator::job_handle::aggregation::Output;
+    use query_coordinator::job_handle::aggregation::Request;
     use query_coordinator::job_handle::aggregation::StepTimes;
+    use query_coordinator::job_handle::group_table::GroupColumn;
+    use query_coordinator::job_handle::group_table::GroupColumnType;
+    use query_coordinator::job_handle::group_table::GroupTable;
+    use query_coordinator::job_handle::group_table::GroupValue;
+    use query_coordinator::job_handle::grouping::GroupRequest;
+    use query_coordinator::job_handle::grouping::Groups;
     use serde_json::Value;
     use spider_core::types::id::JobId;
     use tokio_util::sync::CancellationToken;
@@ -750,7 +835,7 @@ mod tests {
     #[test]
     fn answer_of_a_succeeded_aggregation_has_the_documented_format() -> anyhow::Result<()> {
         assert_eq!(
-            answer_line(report(Ok(vec![
+            answer_line(report(Ok(Output::Values(vec![
                 result(Aggregate::CountAll, AggregateValue::Int64(186_287_600)),
                 result(
                     Aggregate::Sum(column("a.b", AggregateColumnType::Bigint)),
@@ -768,7 +853,7 @@ mod tests {
                     Aggregate::Min(column("x", AggregateColumnType::Double)),
                     AggregateValue::Float64(0.1),
                 ),
-            ])))?,
+            ]))))?,
             concat!(
                 r#"{"format":1,"status":"succeeded","error":null,"spider_job_id":"1234","#,
                 r#""dataset":"default","num_archives":312,"results":["#,
@@ -1071,7 +1156,7 @@ mod tests {
         assert_eq!(
             requests,
             [
-                AggregationRequest {
+                Request::Values(AggregationRequest {
                     dataset: DatasetName::default(),
                     aggregates: vec!["count(*)".parse()?],
                     query_string: NonEmptyString::from_static_str("*"),
@@ -1080,8 +1165,8 @@ mod tests {
                     engine: AggregationEngine::Velox,
                     row_filter: RowFilter::Velox,
                     timeout_secs: NonZeroU64::new(60),
-                },
-                AggregationRequest {
+                }),
+                Request::Values(AggregationRequest {
                     dataset: DatasetName::default(),
                     aggregates: vec!["sum(a)".parse()?, "min(b)".parse()?],
                     query_string: NonEmptyString::from_static_str("c: 1"),
@@ -1090,8 +1175,8 @@ mod tests {
                     engine: AggregationEngine::Velox,
                     row_filter: RowFilter::ClpS,
                     timeout_secs: NonZeroU64::new(7),
-                },
-                AggregationRequest {
+                }),
+                Request::Values(AggregationRequest {
                     dataset: DatasetName::default(),
                     aggregates: vec!["count(*)".parse()?],
                     query_string: NonEmptyString::from_static_str("*"),
@@ -1100,8 +1185,129 @@ mod tests {
                     engine: AggregationEngine::DataFusion,
                     row_filter: RowFilter::Velox,
                     timeout_secs: NonZeroU64::new(60),
-                },
+                }),
             ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn requests_with_groups_have_their_own_fields() -> anyhow::Result<()> {
+        let input = [
+            r#"{"aggregates":["count(*)"],"group_by":["a"],"order_by":"count(*) desc","limit":10}"#,
+            r#"{"aggregates":["count(distinct a)"],"result":"all_pairs","engine":"loop"}"#,
+            concat!(
+                r#"{"aggregates":["count(*)"],"group_by":["a"],"merge":"direct","query":"c: 1","#,
+                r#""begin_ts":1,"ignore_case":true,"timeout_secs":7}"#,
+            ),
+            r#"{"aggregates":["count(*)"],"group_by":["a"],"merge":"direct","result":"all_pairs"}"#,
+            r#"{"aggregates":["count(*)"],"group_by":["a"],"row_filter":"clp-s"}"#,
+            r#"{"aggregates":["count(*)"],"group_by":["a"],"result":"top"}"#,
+            r#"{"aggregates":["count(*)"],"group_by":["a"],"limit":0}"#,
+            r#"{"aggregates":["count(*)"],"limit":1}"#,
+            r#"{"aggregates":["count(*)"],"result":"all_pairs"}"#,
+            r#"{"aggregates":["count(*)"],"merge":"direct"}"#,
+        ]
+        .join("\n");
+        let (_, lines, requests) =
+            serve_input(input.into_bytes(), &CancellationToken::new()).await?;
+        let statuses: Vec<_> = lines[1..]
+            .iter()
+            .map(|line| line.contains(r#""status":"succeeded""#))
+            .collect();
+        assert_eq!(statuses, [vec![true; 3], vec![false; 7]].concat());
+
+        let counts = GroupRequest {
+            dataset: DatasetName::default(),
+            groups: Groups {
+                group_by: vec![NonEmptyString::from_static_str("a")],
+                aggregates: vec![GroupAggregate::CountAll],
+                order_by: None,
+            },
+            limit: None,
+            query_string: NonEmptyString::from_static_str("*"),
+            time_range: TimeRange::default(),
+            ignore_case: false,
+            engine: AggregationEngine::DataFusion,
+            merge: MapMerge::Aggregators,
+            timeout_secs: NonZeroU64::new(60),
+        };
+        assert_eq!(
+            requests,
+            [
+                Request::Groups(GroupRequest {
+                    groups: Groups {
+                        order_by: Some(OrderBy {
+                            aggregate: 0,
+                            descending: true,
+                        }),
+                        ..counts.groups.clone()
+                    },
+                    limit: NonZeroU64::new(10),
+                    ..counts.clone()
+                }),
+                Request::Groups(GroupRequest {
+                    groups: Groups {
+                        group_by: vec![],
+                        aggregates: vec![GroupAggregate::CountDistinct(
+                            NonEmptyString::from_static_str("a")
+                        )],
+                        order_by: None,
+                    },
+                    engine: AggregationEngine::Loop,
+                    merge: MapMerge::AggregatorsOfAllPairs,
+                    ..counts.clone()
+                }),
+                Request::Groups(GroupRequest {
+                    query_string: NonEmptyString::from_static_str("c: 1"),
+                    time_range: TimeRange::new(Some(1), None)?,
+                    ignore_case: true,
+                    merge: MapMerge::Table,
+                    timeout_secs: NonZeroU64::new(7),
+                    ..counts
+                }),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn answer_with_groups_has_the_documented_format() -> anyhow::Result<()> {
+        let line = answer_line(report(Ok(Output::Groups(GroupTable {
+            columns: vec![
+                GroupColumn {
+                    name: "msg".to_owned(),
+                    r#type: GroupColumnType::Varchar,
+                },
+                GroupColumn {
+                    name: "count(*)".to_owned(),
+                    r#type: GroupColumnType::Bigint,
+                },
+            ],
+            rows: vec![
+                vec![
+                    GroupValue::Text("Slow \"query\"".to_owned()),
+                    GroupValue::Integer(i64::MIN),
+                ],
+                vec![GroupValue::Null, GroupValue::Null],
+                vec![
+                    GroupValue::Shortened {
+                        shortened: "x".to_owned(),
+                        sha256: "0f".to_owned(),
+                    },
+                    GroupValue::Integer(0),
+                ],
+            ],
+        }))))?;
+        assert!(
+            line.starts_with(concat!(
+                r#"{"format":1,"status":"succeeded","error":null,"spider_job_id":"1234","#,
+                r#""dataset":"default","num_archives":312,"columns":["#,
+                r#"{"name":"msg","type":"varchar"},{"name":"count(*)","type":"bigint"}],"#,
+                r#""rows":[["Slow \"query\"","-9223372036854775808"],[null,null],"#,
+                r#"[{"shortened":"x","sha256":"0f"},"0"]],"times_us":{"connect":1,"#,
+            )),
+            "{line}"
         );
         Ok(())
     }
@@ -1152,7 +1358,7 @@ mod tests {
     async fn serve_input(
         input: Vec<u8>,
         interruption: &CancellationToken,
-    ) -> anyhow::Result<(Outcome, Vec<String>, Vec<AggregationRequest>)> {
+    ) -> anyhow::Result<(Outcome, Vec<String>, Vec<Request>)> {
         let requests = Mutex::new(Vec::new());
         let mut output = Vec::new();
         let outcome = ServeOptions {
@@ -1165,7 +1371,7 @@ mod tests {
                     .lock()
                     .expect("no aggregation panicked")
                     .push(request);
-                report(Ok(Vec::new()))
+                report(Ok(Output::Values(Vec::new())))
             },
             read_lines(std::io::Cursor::new(input)),
             &mut output,
@@ -1210,7 +1416,7 @@ mod tests {
     /// # Returns
     ///
     /// A report with the given result whose steps took 2, 3, 4, 5 and 6 microseconds.
-    fn report(result: Result<Vec<AggregateResult>, Error>) -> AggregationReport {
+    fn report(result: Result<Output, Error>) -> AggregationReport {
         AggregationReport {
             result,
             spider_job_id: Some(JobId::from(1234)),

@@ -19,6 +19,7 @@ use crate::schema::create_archives_table_statement;
 use crate::schema::create_column_metadata_table_statement;
 use crate::schema::create_compression_jobs_table_statement;
 use crate::schema::create_datasets_table_statement;
+use crate::schema::create_group_maps_table_statement;
 use crate::schema::create_long_span_archives_table_statement;
 use crate::schema::create_query_jobs_table_statement;
 
@@ -95,6 +96,7 @@ impl ClpDbClient {
             create_column_metadata_table_statement(&self.inner.tables),
             create_compression_jobs_table_statement(&self.inner.tables),
             create_query_jobs_table_statement(&self.inner.tables),
+            create_group_maps_table_statement(&self.inner.tables),
         ] {
             sqlx::query(&statement).execute(&self.inner.pool).await?;
         }

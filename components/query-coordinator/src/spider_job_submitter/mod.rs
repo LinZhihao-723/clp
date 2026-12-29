@@ -10,6 +10,7 @@ use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
 use spider_core::types::io::TaskGraphInput;
 
+pub use self::spider::repeat_failed_read;
 use crate::Error;
 
 /// A job's terminal outcome.

@@ -13,6 +13,7 @@ use clp_rust_utils::task_io::query::aggregation::AggregateFunction;
 use clp_rust_utils::task_io::query::aggregation::AggregationEngine;
 use clp_rust_utils::task_io::query::grouping::GroupAggregate;
 use clp_rust_utils::task_io::query::grouping::GroupQuery;
+use clp_rust_utils::task_io::query::grouping::MapMerge;
 use clp_rust_utils::task_io::query::grouping::OrderBy;
 use non_empty_string::NonEmptyString;
 
@@ -165,6 +166,10 @@ pub struct GroupRequest {
     pub time_range: TimeRange,
     pub ignore_case: bool,
     pub engine: AggregationEngine,
+    pub merge: MapMerge,
+
+    /// How long the aggregation may take before its job is cancelled.
+    pub timeout_secs: Option<NonZeroU64>,
 }
 
 impl GroupRequest {
