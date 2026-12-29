@@ -764,7 +764,10 @@ const fn stored_types(column_type: AggregateColumnType) -> &'static [ColumnType]
 /// * [`StopCondition::guard`]'s errors, which include those of [`SpiderJobSubmitter::submit_job`]
 ///   and [`AggregatorValueReader::read_aggregator_values`].
 /// * [`run_to_completion`]'s errors.
-/// * [`AggregationQuery::final_values`]'s errors.
+/// * [`AggregationPlan::final_values`]'s errors.
+///
+/// [`AggregationPlan::final_values`]:
+///     clp_rust_utils::task_io::query::aggregation::AggregationPlan::final_values
 async fn run_job<SpiderType: SpiderJobSubmitter + AggregatorValueReader>(
     spider: &SpiderType,
     resource_group_id: ResourceGroupId,
@@ -775,7 +778,7 @@ async fn run_job<SpiderType: SpiderJobSubmitter + AggregatorValueReader>(
     progress: &mut Progress,
 ) -> Result<Vec<AggregateValue>, Error> {
     let step_start = RawInstant::now();
-    let (graph, input) = query.build_graph(archives, options.max_num_retry)?;
+    let (plan, graph, input) = query.build_graph(archives, options.max_num_retry)?;
     let spider_job_id = stop
         .guard(spider.submit_job(resource_group_id, &graph, &input))
         .await?;
@@ -800,7 +803,7 @@ async fn run_job<SpiderType: SpiderJobSubmitter + AggregatorValueReader>(
     let values = stop
         .guard(spider.read_aggregator_values(spider_job_id))
         .await?;
-    let values = query.final_values(&values)?;
+    let values = plan.final_values(&values)?;
     progress.times.read = Some(step_start.elapsed());
     Ok(values)
 }

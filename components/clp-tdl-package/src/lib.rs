@@ -40,14 +40,7 @@ spider_tdl::register_tdl_package! {
         task::query::clp_s_top_n_search_with_cutoff_task,
         task::query::clp_s_top_n_search_with_hit_ranges_task,
         task::query::count_timeline_task,
-        task::query::aggregation::clp_s_aggregate_1_task,
-        task::query::aggregation::clp_s_aggregate_2_task,
-        task::query::aggregation::clp_s_aggregate_3_task,
-        task::query::aggregation::clp_s_aggregate_4_task,
-        task::query::aggregation::clp_s_aggregate_5_task,
-        task::query::aggregation::clp_s_aggregate_6_task,
-        task::query::aggregation::clp_s_aggregate_7_task,
-        task::query::aggregation::clp_s_aggregate_8_task,
+        task::query::aggregation::clp_s_aggregate_task,
         task::query::clp_s_extract_json_task,
         task::query::commit_timeline_task,
         task::query::launch_top_n_query_subtrees_task,
@@ -556,9 +549,10 @@ mod tests {
         ))?;
         inputs.append_serialize(&cutoff_timestamp_millisecs)?;
         inputs.append_serialize(&num_hits)?;
-        let (outputs, children) = execute_task("query::finish_hit_batch_with_aggregators", inputs)?
-            .expect("the finisher succeeds")
-            .into_parts();
+        let (outputs, children, _) =
+            execute_task("query::finish_hit_batch_with_aggregators", inputs)?
+                .expect("the finisher succeeds")
+                .into_parts();
 
         let outputs = TaskOutputsSerializer::deserialize(&outputs)?;
         let [query_job_id] = outputs.as_slice() else {

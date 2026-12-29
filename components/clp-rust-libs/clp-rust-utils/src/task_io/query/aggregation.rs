@@ -8,10 +8,10 @@ use std::fmt::Formatter;
 use non_empty_string::NonEmptyString;
 use serde::Deserialize;
 use serde::Serialize;
-use serde::Serializer;
 use spider_core::task::AggregatorDescriptor;
 use spider_core::task::AggregatorId;
 use spider_core::task::AggregatorOperation;
+use spider_core::task::AggregatorUpdateValue;
 use spider_core::task::AggregatorValue;
 use spider_core::task::AggregatorValueType;
 use spider_core::task::DataTypeDescriptor;
@@ -26,8 +26,7 @@ use strum::EnumString;
 use crate::job_config::SearchQuery;
 use crate::task_io::query::SelectedArchive;
 
-/// The maximum number of aggregates in an [`AggregationQuery`]. The TDL package has a task for each
-/// number of aggregates up to this one.
+/// The maximum number of aggregates in an [`AggregationQuery`].
 pub const MAX_NUM_AGGREGATES: usize = 8;
 
 /// An error building an aggregation or its task graph, or interpreting its values.
@@ -35,6 +34,9 @@ pub const MAX_NUM_AGGREGATES: usize = 8;
 pub enum Error {
     #[error("an aggregation needs 1 to {MAX_NUM_AGGREGATES} aggregates, got {num_aggregates}")]
     InvalidNumAggregates { num_aggregates: usize },
+
+    #[error("the plan has no aggregator for `{aggregate}`")]
+    MissingAggregator { aggregate: Aggregate },
 
     #[error("cannot build an aggregation graph without archives")]
     NoArchives,
@@ -48,9 +50,9 @@ pub enum Error {
     #[error("cannot sum up the timestamps of `{path}`")]
     TimestampSum { path: NonEmptyString },
 
-    #[error("expected the values of {num_aggregates} aggregators, got {actual:?}")]
+    #[error("expected the values of the aggregators {expected:?}, got {actual:?}")]
     UnexpectedAggregators {
-        num_aggregates: usize,
+        expected: Vec<AggregatorId>,
         actual: Vec<AggregatorId>,
     },
 
@@ -130,12 +132,13 @@ impl AggregationQuery {
         self.row_filter
     }
 
-    /// Builds a job with one task per archive and one aggregator per aggregate.
+    /// Builds a job with one task per archive and one aggregator per distinct aggregate.
     ///
     /// # Returns
     ///
     /// A tuple on success, containing:
     ///
+    /// * The plan, which every task gets as an input.
     /// * The task graph.
     /// * The task graph's positional input.
     ///
@@ -158,37 +161,41 @@ impl AggregationQuery {
         &self,
         archives: &[SelectedArchive],
         max_num_retry: u32,
-    ) -> Result<(TaskGraph, TaskGraphInput), Error> {
+    ) -> Result<(AggregationPlan, TaskGraph, TaskGraphInput), Error> {
         if archives.is_empty() {
             return Err(Error::NoArchives);
         }
 
         let mut graph = TaskGraph::new(None, None)?;
-        let mut outputs = Vec::with_capacity(self.aggregates.len());
+        let mut aggregator_ids = HashMap::with_capacity(self.aggregates.len());
         for aggregate in &self.aggregates {
-            let id = graph.insert_aggregator(AggregatorDescriptor {
-                operation: aggregate.function().aggregator_operation(),
-                value_type: aggregate.value_type(),
-                inherited_from: None,
-            })?;
-            outputs.push(DataTypeDescriptor::Aggregator(id));
+            if !aggregator_ids.contains_key(aggregate) {
+                let id = graph.insert_aggregator(AggregatorDescriptor {
+                    operation: aggregate.function().aggregator_operation(),
+                    value_type: aggregate.value_type(),
+                })?;
+                aggregator_ids.insert(aggregate.clone(), id);
+            }
         }
+        let plan = AggregationPlan {
+            query: self.clone(),
+            aggregator_ids,
+        };
 
         // Keep task names and positional input order in sync with the TDL package.
-        let task_function = format!("query::clp_s_aggregate_{}", self.aggregates.len());
         let mut inputs = TaskGraphInputBuilder::new();
-        let query_input = inputs.create_shared_input_payload(self)?;
+        let plan_input = inputs.create_shared_input_payload(&plan)?;
         let mut dataset_inputs = HashMap::new();
         for archive in archives {
             graph.insert_task(TaskDescriptor {
                 tdl_context: TdlContext {
                     package: "clp".to_owned(),
-                    task_func: task_function.clone(),
+                    task_func: "query::clp_s_aggregate".to_owned(),
                 },
                 execution_policy: Some(archive.execution_policy(max_num_retry)),
                 inputs: vec![
                     DataTypeDescriptor::Value(ValueTypeDescriptor::struct_from_name(
-                        "AggregationQuery",
+                        "AggregationPlan",
                     )?),
                     DataTypeDescriptor::Value(ValueTypeDescriptor::struct_from_name(
                         "DatasetName",
@@ -197,7 +204,7 @@ impl AggregationQuery {
                         "NonEmptyString",
                     )?),
                 ],
-                outputs: outputs.clone(),
+                outputs: vec![],
                 input_sources: None,
                 wait_for: vec![],
             })?;
@@ -207,57 +214,11 @@ impl AggregationQuery {
                     *entry.insert(inputs.create_shared_input_payload(&archive.dataset)?)
                 }
             };
-            inputs.append_shared_task_input(query_input)?;
+            inputs.append_shared_task_input(plan_input)?;
             inputs.append_shared_task_input(dataset_input)?;
             inputs.append_task_input(&archive.uuid)?;
         }
-        Ok((graph, inputs.build()))
-    }
-
-    /// Interprets the final values of the aggregators of a job that [`Self::build_graph`] built.
-    ///
-    /// # Returns
-    ///
-    /// The value of each aggregate, in the order of [`Self::aggregates`], on success.
-    ///
-    /// # Errors
-    ///
-    /// ## Returned directly
-    ///
-    /// * [`Error::UnexpectedAggregators`] if `values` aren't those of one aggregator per aggregate,
-    ///   in order.
-    /// * [`Error::Overflow`] if the sum of the archives' values is outside the range of [`i64`].
-    ///
-    /// ## Forwarded from calls
-    ///
-    /// * [`Aggregate::check_value`]'s errors.
-    pub fn final_values(
-        &self,
-        values: &[(AggregatorId, AggregatorValue)],
-    ) -> Result<Vec<AggregateValue>, Error> {
-        let expected_ids = (0..).map(AggregatorId::new).take(self.aggregates.len());
-        if !expected_ids.eq(values.iter().map(|(id, _)| *id)) {
-            return Err(Error::UnexpectedAggregators {
-                num_aggregates: self.aggregates.len(),
-                actual: values.iter().map(|(id, _)| *id).collect(),
-            });
-        }
-        self.aggregates
-            .iter()
-            .zip(values)
-            .map(|(aggregate, (_, value))| {
-                aggregate.check_value(match value {
-                    AggregatorValue::Null => AggregateValue::Null,
-                    AggregatorValue::Int64(value) => AggregateValue::Int64(*value),
-                    AggregatorValue::Float64(value) => AggregateValue::Float64(*value),
-                    AggregatorValue::Overflow => {
-                        return Err(Error::Overflow {
-                            aggregate: aggregate.clone(),
-                        });
-                    }
-                })
-            })
-            .collect()
+        Ok((plan, graph, inputs.build()))
     }
 
     /// # Returns
@@ -285,6 +246,84 @@ impl TryFrom<UncheckedAggregationQuery> for AggregationQuery {
     }
 }
 
+/// An [`AggregationQuery`] with the aggregators that combine the archives' values.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AggregationPlan {
+    pub query: AggregationQuery,
+
+    /// The aggregator of each of the query's aggregates. Equal aggregates share one.
+    pub aggregator_ids: HashMap<Aggregate, AggregatorId>,
+}
+
+impl AggregationPlan {
+    /// # Returns
+    ///
+    /// The aggregator of `aggregate` on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`Error::MissingAggregator`] if the plan has no aggregator for `aggregate`.
+    pub fn aggregator_id(&self, aggregate: &Aggregate) -> Result<AggregatorId, Error> {
+        self.aggregator_ids
+            .get(aggregate)
+            .copied()
+            .ok_or_else(|| Error::MissingAggregator {
+                aggregate: aggregate.clone(),
+            })
+    }
+
+    /// Interprets the final values of the aggregators of a job that
+    /// [`AggregationQuery::build_graph`] built.
+    ///
+    /// # Returns
+    ///
+    /// The value of each aggregate, in the order of [`AggregationQuery::aggregates`], on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`Error::UnexpectedAggregators`] if `values` aren't those of the plan's aggregators, in
+    ///   ascending order of the IDs.
+    /// * [`Error::Overflow`] if the sum of the archives' values is outside the range of [`i64`].
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`Self::aggregator_id`]'s errors.
+    /// * [`Aggregate::check_value`]'s errors.
+    pub fn final_values(
+        &self,
+        values: &[(AggregatorId, AggregatorValue)],
+    ) -> Result<Vec<AggregateValue>, Error> {
+        let mut expected: Vec<_> = self.aggregator_ids.values().copied().collect();
+        expected.sort_unstable();
+        let actual: Vec<_> = values.iter().map(|(id, _)| *id).collect();
+        if expected != actual {
+            return Err(Error::UnexpectedAggregators { expected, actual });
+        }
+        let values: HashMap<_, _> = values.iter().copied().collect();
+        self.query
+            .aggregates()
+            .iter()
+            .map(|aggregate| {
+                aggregate.check_value(match values[&self.aggregator_id(aggregate)?] {
+                    AggregatorValue::Null => AggregateValue::Null,
+                    AggregatorValue::Int64(value) => AggregateValue::Int64(value),
+                    AggregatorValue::Float64(value) => AggregateValue::Float64(value),
+                    AggregatorValue::Overflow => {
+                        return Err(Error::Overflow {
+                            aggregate: aggregate.clone(),
+                        });
+                    }
+                })
+            })
+            .collect()
+    }
+}
+
 /// What evaluates the query's conditions for each row.
 #[derive(
     Clone, Copy, Debug, Default, Deserialize, EnumString, Eq, PartialEq, Serialize, strum::Display,
@@ -300,7 +339,7 @@ pub enum RowFilter {
 }
 
 /// An aggregate over the matching events, or over the values that a column has in them.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub enum Aggregate {
     /// The number of events.
     CountAll,
@@ -474,7 +513,7 @@ impl AggregateFunction {
 }
 
 /// A column, as one type of values at a path. Values of other types at the path are ignored.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AggregateColumn {
     /// The keys on the way to the value, joined by `.` and escaped as in KQL.
@@ -501,8 +540,6 @@ pub enum AggregateColumnType {
 }
 
 /// The value of an [`Aggregate`].
-///
-/// It serializes as nil or a bare number, which is what a Spider aggregator accepts.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AggregateValue {
     /// No matching event has a value in the aggregated column.
@@ -512,15 +549,12 @@ pub enum AggregateValue {
     Float64(f64),
 }
 
-impl Serialize for AggregateValue {
-    fn serialize<SerializerType: Serializer>(
-        &self,
-        serializer: SerializerType,
-    ) -> Result<SerializerType::Ok, SerializerType::Error> {
-        match self {
-            Self::Null => serializer.serialize_none(),
-            Self::Int64(value) => serializer.serialize_i64(*value),
-            Self::Float64(value) => serializer.serialize_f64(*value),
+impl From<AggregateValue> for AggregatorUpdateValue {
+    fn from(value: AggregateValue) -> Self {
+        match value {
+            AggregateValue::Null => Self::Null,
+            AggregateValue::Int64(value) => Self::Int64(value),
+            AggregateValue::Float64(value) => Self::Float64(value),
         }
     }
 }
@@ -543,6 +577,8 @@ mod tests {
     use non_empty_string::NonEmptyString;
     use spider_core::task::AggregatorId;
     use spider_core::task::AggregatorOperation;
+    use spider_core::task::AggregatorUpdateValue;
+    use spider_core::task::AggregatorUpdates;
     use spider_core::task::AggregatorValue;
     use spider_core::task::AggregatorValueType;
     use spider_core::task::TimeoutPolicy;
@@ -553,6 +589,7 @@ mod tests {
     use super::AggregateColumnType;
     use super::AggregateFunction;
     use super::AggregateValue;
+    use super::AggregationPlan;
     use super::AggregationQuery;
     use super::Error;
     use super::MAX_NUM_AGGREGATES;
@@ -566,7 +603,7 @@ mod tests {
     use crate::types::non_empty_string::ExpectedNonEmpty;
 
     #[test]
-    fn graph_has_a_task_per_archive_connected_to_an_aggregator_per_aggregate() -> anyhow::Result<()>
+    fn graph_has_a_task_per_archive_and_an_aggregator_per_distinct_aggregate() -> anyhow::Result<()>
     {
         const MAX_NUM_RETRY: u32 = 3;
 
@@ -578,8 +615,9 @@ mod tests {
             Aggregate::Min(column(AggregateColumnType::Timestamp)),
             Aggregate::Max(column(AggregateColumnType::Double)),
             Aggregate::Max(column(AggregateColumnType::Bigint)),
-            Aggregate::Max(column(AggregateColumnType::Bigint)),
+            Aggregate::Sum(column(AggregateColumnType::Bigint)),
         ];
+        let expected_ids = [0, 1, 2, 3, 4, 5, 6, 2].map(AggregatorId::new);
         let expected_aggregators = [
             (AggregatorOperation::Sum, AggregatorValueType::Int64),
             (AggregatorOperation::Sum, AggregatorValueType::Int64),
@@ -587,7 +625,6 @@ mod tests {
             (AggregatorOperation::Sum, AggregatorValueType::Float64),
             (AggregatorOperation::Min, AggregatorValueType::Int64),
             (AggregatorOperation::Max, AggregatorValueType::Float64),
-            (AggregatorOperation::Max, AggregatorValueType::Int64),
             (AggregatorOperation::Max, AggregatorValueType::Int64),
         ];
         assert_eq!(all_aggregates.len(), MAX_NUM_AGGREGATES);
@@ -600,7 +637,7 @@ mod tests {
         for num_aggregates in 1..=MAX_NUM_AGGREGATES {
             let query =
                 AggregationQuery::new(search_query(), all_aggregates[..num_aggregates].to_vec())?;
-            let (graph, input) = query.build_graph(&archives, MAX_NUM_RETRY)?;
+            let (plan, graph, input) = query.build_graph(&archives, MAX_NUM_RETRY)?;
 
             assert_eq!(
                 graph
@@ -608,18 +645,24 @@ mod tests {
                     .iter()
                     .map(|aggregator| (aggregator.operation, aggregator.value_type))
                     .collect::<Vec<_>>(),
-                expected_aggregators[..num_aggregates]
+                expected_aggregators[..num_aggregates.min(expected_aggregators.len())]
             );
-            let ids: Vec<_> = (0..).map(AggregatorId::new).take(num_aggregates).collect();
+            assert_eq!(plan.query, query);
+            assert_eq!(
+                plan.aggregator_ids,
+                all_aggregates[..num_aggregates]
+                    .iter()
+                    .cloned()
+                    .zip(expected_ids)
+                    .collect()
+            );
             assert_eq!(graph.get_num_tasks(), archives.len());
             for (index, archive) in archives.iter().enumerate() {
                 let task = graph.get_task(index).expect("the task exists");
-                assert_eq!(
-                    task.get_tdl_context().task_func,
-                    format!("query::clp_s_aggregate_{num_aggregates}")
-                );
+                assert_eq!(task.get_tdl_context().task_func, "query::clp_s_aggregate");
                 assert_eq!(task.get_aggregator_connections().get_inputs(), &[]);
-                assert_eq!(task.get_aggregator_connections().get_outputs(), ids);
+                assert_eq!(task.get_aggregator_connections().get_outputs(), &[]);
+                assert_eq!(task.get_output_dep_indices(), &[] as &[usize]);
                 assert_eq!(
                     *task.get_execution_policy(),
                     archive.execution_policy(MAX_NUM_RETRY)
@@ -641,10 +684,7 @@ mod tests {
                 .chunks(3)
                 .zip(&archives)
             {
-                assert_eq!(
-                    rmp_serde::from_slice::<AggregationQuery>(&values[0])?,
-                    query
-                );
+                assert_eq!(rmp_serde::from_slice::<AggregationPlan>(&values[0])?, plan);
                 assert_eq!(
                     rmp_serde::from_slice::<DatasetName>(&values[1])?,
                     archive.dataset
@@ -725,17 +765,15 @@ mod tests {
 
     #[test]
     fn final_values_follow_the_order_of_the_aggregates() -> anyhow::Result<()> {
-        let query = AggregationQuery::new(
-            search_query(),
-            vec![
-                Aggregate::CountAll,
-                Aggregate::Sum(column(AggregateColumnType::Bigint)),
-                Aggregate::Max(column(AggregateColumnType::Double)),
-                Aggregate::Min(column(AggregateColumnType::Timestamp)),
-            ],
-        )?;
+        let aggregates = vec![
+            Aggregate::CountAll,
+            Aggregate::Sum(column(AggregateColumnType::Bigint)),
+            Aggregate::Max(column(AggregateColumnType::Double)),
+            Aggregate::Min(column(AggregateColumnType::Timestamp)),
+        ];
+        let plan = plan(aggregates.clone())?;
         assert_eq!(
-            query.final_values(&with_ids(&[
+            plan.final_values(&with_ids(&[
                 AggregatorValue::Int64(3),
                 AggregatorValue::Int64(i64::MIN),
                 AggregatorValue::Float64(0.5),
@@ -749,7 +787,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            query.values_without_archives(),
+            plan.query.values_without_archives(),
             [
                 AggregateValue::Int64(0),
                 AggregateValue::Null,
@@ -757,19 +795,62 @@ mod tests {
                 AggregateValue::Null,
             ]
         );
+
+        let plan = AggregationPlan {
+            query: plan.query,
+            aggregator_ids: aggregates
+                .into_iter()
+                .zip([9, 7, 5, 6].map(AggregatorId::new))
+                .collect(),
+        };
+        assert_eq!(
+            plan.final_values(&[
+                (AggregatorId::new(5), AggregatorValue::Float64(0.5)),
+                (AggregatorId::new(6), AggregatorValue::Null),
+                (AggregatorId::new(7), AggregatorValue::Int64(i64::MIN)),
+                (AggregatorId::new(9), AggregatorValue::Int64(3)),
+            ])?,
+            [
+                AggregateValue::Int64(3),
+                AggregateValue::Int64(i64::MIN),
+                AggregateValue::Float64(0.5),
+                AggregateValue::Null,
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn equal_aggregates_have_the_same_final_value() -> anyhow::Result<()> {
+        let sum = Aggregate::Sum(column(AggregateColumnType::Bigint));
+        let plan = plan(vec![sum.clone(), Aggregate::CountAll, sum])?;
+        assert_eq!(
+            plan.final_values(&with_ids(&[
+                AggregatorValue::Int64(-7),
+                AggregatorValue::Int64(3),
+            ]))?,
+            [
+                AggregateValue::Int64(-7),
+                AggregateValue::Int64(3),
+                AggregateValue::Int64(-7),
+            ]
+        );
         Ok(())
     }
 
     #[test]
     fn final_values_of_other_aggregators_are_rejected() -> anyhow::Result<()> {
-        let query = AggregationQuery::new(search_query(), vec![Aggregate::CountAll; 2])?;
+        let count = Aggregate::Count(column(AggregateColumnType::Double));
+        let mut plan = plan(vec![Aggregate::CountAll, count.clone()])?;
         let one = AggregatorValue::Int64(1);
         for values in [
+            vec![],
             with_ids(&[one]),
             with_ids(&[one; 3]),
             vec![(AggregatorId::new(1), one), (AggregatorId::new(0), one)],
+            vec![(AggregatorId::new(0), one), (AggregatorId::new(2), one)],
         ] {
-            let error = query
+            let error = plan
                 .final_values(&values)
                 .expect_err("the aggregators don't match the aggregates");
             assert!(
@@ -777,14 +858,32 @@ mod tests {
                 "{error:?}"
             );
         }
+
+        plan.aggregator_ids
+            .insert(count.clone(), AggregatorId::new(0));
+        let error = plan
+            .final_values(&with_ids(&[one]))
+            .expect_err("different aggregates can't share an aggregator");
+        assert!(
+            matches!(error, Error::UnexpectedAggregators { .. }),
+            "{error:?}"
+        );
+
+        plan.aggregator_ids.remove(&count);
+        let error = plan
+            .final_values(&with_ids(&[one]))
+            .expect_err("an aggregate has no aggregator");
+        assert_eq!(
+            error.to_string(),
+            "the plan has no aggregator for `count(a.b:double)`"
+        );
         Ok(())
     }
 
     #[test]
     fn values_that_no_archive_can_have_are_errors_instead_of_numbers() {
         let final_value = |aggregate: &Aggregate, value| {
-            AggregationQuery::new(search_query(), vec![aggregate.clone()])?
-                .final_values(&with_ids(&[value]))
+            plan(vec![aggregate.clone()])?.final_values(&with_ids(&[value]))
         };
         for count in [
             Aggregate::CountAll,
@@ -840,17 +939,25 @@ mod tests {
     }
 
     #[test]
-    fn values_serialize_as_the_numbers_that_aggregators_decode() -> anyhow::Result<()> {
+    fn values_reach_the_aggregators_unchanged() -> anyhow::Result<()> {
+        let round_trip = |value: AggregateValue| -> anyhow::Result<AggregatorUpdateValue> {
+            let mut updates = AggregatorUpdates::default();
+            updates.set(AggregatorId::new(0), value.into());
+            Ok(AggregatorUpdates::from_bytes(&updates.to_bytes())?.as_slice()[0].1)
+        };
         for (value, expected) in [
-            (AggregateValue::Null, None),
-            (AggregateValue::Int64(i64::MIN), Some(i64::MIN)),
-            (AggregateValue::Int64(5), Some(5)),
-            (AggregateValue::Int64(i64::MAX), Some(i64::MAX)),
+            (AggregateValue::Null, AggregatorUpdateValue::Null),
+            (
+                AggregateValue::Int64(i64::MIN),
+                AggregatorUpdateValue::Int64(i64::MIN),
+            ),
+            (AggregateValue::Int64(5), AggregatorUpdateValue::Int64(5)),
+            (
+                AggregateValue::Int64(i64::MAX),
+                AggregatorUpdateValue::Int64(i64::MAX),
+            ),
         ] {
-            assert_eq!(
-                rmp_serde::from_slice::<Option<i64>>(&rmp_serde::to_vec(&value)?)?,
-                expected
-            );
+            assert_eq!(round_trip(value)?, expected);
         }
         for value in [
             -0.0,
@@ -860,13 +967,14 @@ mod tests {
             f64::INFINITY,
             f64::NEG_INFINITY,
         ] {
-            let payload = rmp_serde::to_vec(&AggregateValue::Float64(value))?;
-            assert_eq!(
-                rmp_serde::from_slice::<Option<f64>>(&payload)?.map(f64::to_bits),
-                Some(value.to_bits())
+            let update = round_trip(AggregateValue::Float64(value))?;
+            assert!(
+                matches!(
+                    update,
+                    AggregatorUpdateValue::Float64(actual) if actual.to_bits() == value.to_bits()
+                ),
+                "{update:?}"
             );
-            rmp_serde::from_slice::<Option<i64>>(&payload)
-                .expect_err("an integer aggregator rejects floats");
         }
         Ok(())
     }
@@ -879,6 +987,22 @@ mod tests {
             path: NonEmptyString::from_static_str("a.b"),
             column_type,
         }
+    }
+
+    /// # Returns
+    ///
+    /// The plan of a job that aggregates one archive on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`AggregationQuery::new`]'s errors.
+    /// * [`AggregationQuery::build_graph`]'s errors.
+    fn plan(aggregates: Vec<Aggregate>) -> Result<AggregationPlan, Error> {
+        let (plan, ..) = AggregationQuery::new(search_query(), aggregates)?
+            .build_graph(&[archive("default", 1)], 0)?;
+        Ok(plan)
     }
 
     /// # Returns

@@ -107,6 +107,18 @@ pub enum HitAggregators {
     },
 }
 
+impl HitAggregators {
+    /// # Returns
+    ///
+    /// The number of aggregators that the chain's first batch defines.
+    const fn num_aggregators(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::MinSum | Self::Cutoff | Self::NthLargest { .. } => 2,
+        }
+    }
+}
+
 /// The optional behaviours of a search's hit-batch chain.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -453,7 +465,7 @@ impl TopNSearch {
 
     /// Applies the hit collection's progress after the latest batch, as [`Self::adapt_batch`]
     /// describes, then builds the next hit batch, which doesn't publish the hits. It must be a
-    /// child of the latest batch, since it inherits that batch's aggregators.
+    /// child of the latest batch, since it uses the aggregators that the first batch defines.
     ///
     /// # Returns
     ///
@@ -603,8 +615,8 @@ impl TopNSearch {
     }
 
     /// Builds a hit batch from the head of the remaining archives, with a commit that publishes the
-    /// hits if `publish_hits` is set. The batch inherits the chain's aggregators from its parent
-    /// job if `inherits_aggregators` is set, or defines them otherwise.
+    /// hits if `publish_hits` is set. The batch uses the chain's aggregators of an ancestor job if
+    /// `inherits_aggregators` is set, or defines them otherwise.
     ///
     /// # Returns
     ///
@@ -623,7 +635,7 @@ impl TopNSearch {
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`TaskGraph::new`]'s errors.
+    /// * [`TaskGraph::new_child`]'s errors.
     /// * [`Self::append_batch_searches`]'s errors.
     /// * [`Self::append_finisher`]'s errors.
     ///
@@ -652,9 +664,14 @@ impl TopNSearch {
             tdl_context: tdl_context("query::publish_hits"),
             execution_policy: Some(control_execution_policy()),
         });
+        let first_aggregator_id = AggregatorId::new(if inherits_aggregators {
+            self.options.aggregators.num_aggregators()
+        } else {
+            0
+        });
         let batch_len = self.batch_len();
         let (mut graph, mut inputs) = self.append_batch_searches(
-            TaskGraph::new(commit, None)?,
+            TaskGraph::new_child(first_aggregator_id, commit, None)?,
             &self.archives[..batch_len],
             inherits_aggregators,
         )?;
@@ -670,8 +687,8 @@ impl TopNSearch {
     }
 
     /// Appends the searches of a hit batch's archives to a graph without tasks, connected to the
-    /// chain's aggregators if there are any. These are inherited from the parent job if
-    /// `inherits_aggregators` is set, or defined in this graph otherwise.
+    /// chain's aggregators if there are any. These belong to an ancestor job if
+    /// `inherits_aggregators` is set, or are defined in this graph otherwise.
     ///
     /// # Returns
     ///
@@ -743,12 +760,13 @@ impl TopNSearch {
                     Some(max_hit_ranges),
                 ),
             };
-        for (raw_id, operation) in (0..).zip(operations) {
-            graph.insert_aggregator(AggregatorDescriptor {
-                operation,
-                value_type: AggregatorValueType::Int64,
-                inherited_from: inherits_aggregators.then(|| AggregatorId::new(raw_id)),
-            })?;
+        if !inherits_aggregators {
+            for operation in operations {
+                graph.insert_aggregator(AggregatorDescriptor {
+                    operation,
+                    value_type: AggregatorValueType::Int64,
+                })?;
+            }
         }
         append_hit_search_tasks(
             graph,
@@ -776,7 +794,7 @@ impl TopNSearch {
         }
     }
 
-    /// Appends the batch finisher, which reads all of the graph's aggregators, and its continuation
+    /// Appends the batch finisher, which reads all of the chain's aggregators, and its continuation
     /// input.
     ///
     /// # Errors
@@ -987,7 +1005,7 @@ fn append_archive_tasks(
     Ok((graph, inputs))
 }
 
-/// Appends an archive search for each archive. Its last inputs are connected to the graph's first
+/// Appends an archive search for each archive. Its last inputs are connected to the chain's first
 /// `num_read_aggregators` aggregators, and its outputs to all of them. `max_hit_ranges` is the
 /// input before the connected ones, if it's given.
 ///
@@ -1061,11 +1079,17 @@ fn append_hit_search_tasks(
 
 /// # Returns
 ///
-/// Connections to all aggregators of `graph`, in the order of their indices.
+/// Connections to all aggregators that `graph` and the job's ancestors define, in the order of
+/// their IDs.
 fn aggregator_connections(graph: &TaskGraph) -> impl Iterator<Item = DataTypeDescriptor> {
-    (0..)
+    let num_ancestor_aggregators = graph.get_first_aggregator_id().get();
+    let own_ids = (num_ancestor_aggregators..)
         .zip(graph.get_aggregators())
-        .map(|(raw_id, _)| DataTypeDescriptor::Aggregator(AggregatorId::new(raw_id)))
+        .map(|(raw_id, _)| raw_id);
+    (0..num_ancestor_aggregators)
+        .chain(own_ids)
+        .map(AggregatorId::new)
+        .map(DataTypeDescriptor::Aggregator)
 }
 
 /// # Returns
@@ -1782,11 +1806,11 @@ mod tests {
                     assert_eq!(timeline.get_aggregators(), &[]);
                 }
                 let (first, inputs) = search.build_first_hit_graph(publish_hits)?;
-                assert_two_searches_and_finisher(&first, &tasks, false);
+                assert_two_searches_and_finisher(&first, &tasks, true);
                 let (next, _) = continuation(inputs)?
                     .build_next_hit_graph(&HitProgress::BelowLimit { count: 2 })?
                     .expect("archives remain below the hit limit");
-                assert_two_searches_and_finisher(&next, &tasks, true);
+                assert_two_searches_and_finisher(&next, &tasks, false);
             }
         }
         Ok(())
@@ -1997,8 +2021,8 @@ mod tests {
     }
 
     /// Asserts that a hit batch consists of two archive searches and a finisher that waits for
-    /// them, that these tasks read and update aggregators as `tasks` describes, and that only the
-    /// finisher has a job output.
+    /// them, that these tasks read and update aggregators as `tasks` describes, that only the first
+    /// batch defines aggregators, and that only the finisher has a job output.
     ///
     /// # Panics
     ///
@@ -2006,21 +2030,28 @@ mod tests {
     fn assert_two_searches_and_finisher(
         graph: &super::TaskGraph,
         tasks: &BatchTasks,
-        are_inherited: bool,
+        is_first_batch: bool,
     ) {
         let ids: Vec<_> = (0..)
             .take(tasks.operations.len())
             .map(AggregatorId::new)
             .collect();
-        let expected_aggregators: Vec<_> = ids
+        let (expected_first_id, defined_operations) = if is_first_batch {
+            (0, tasks.operations)
+        } else {
+            (ids.len(), [].as_slice())
+        };
+        let expected_aggregators: Vec<_> = defined_operations
             .iter()
-            .zip(tasks.operations)
-            .map(|(&id, &operation)| AggregatorDescriptor {
+            .map(|&operation| AggregatorDescriptor {
                 operation,
                 value_type: AggregatorValueType::Int64,
-                inherited_from: are_inherited.then_some(id),
             })
             .collect();
+        assert_eq!(
+            usize::try_from(graph.get_first_aggregator_id().get()).ok(),
+            Some(expected_first_id)
+        );
         assert_eq!(graph.get_aggregators(), expected_aggregators);
         assert_eq!(graph.get_num_tasks(), 3);
         for index in 0..2 {

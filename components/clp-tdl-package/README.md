@@ -24,9 +24,9 @@ documented below.
   the completed histogram after all archive tasks succeed.
 * `query::clp_s_extract_json`: Extract a single archive's log events as ordered JSON chunks and
   publish them to the stream output.
-* `query::clp_s_aggregate_1` to `query::clp_s_aggregate_8`: Compute the counts, sums, minimums and
-  maximums of a query over a single archive with Velox, and output one value per aggregate. The
-  number in the name is the number of aggregates. Spider aggregators combine the archives' values.
+* `query::clp_s_aggregate`: Compute the counts, sums, minimums and maximums of a query over a single
+  archive with Velox. The task has no outputs: it updates one Spider aggregator per distinct
+  aggregate, and the aggregators combine the archives' values.
 
 #### Top-N search
 

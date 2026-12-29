@@ -1,4 +1,4 @@
-//! The tasks that aggregate a single archive with Velox, one for each number of aggregates.
+//! The task that aggregates a single archive with Velox.
 
 use anyhow::Context;
 use clp_rust_utils::archive::ArchiveUuid;
@@ -6,8 +6,7 @@ use clp_rust_utils::clp_config::package::config::ArchiveOutputStorage;
 use clp_rust_utils::clp_config::package::config::SpiderTaskExecutorConfig;
 use clp_rust_utils::clp_config::package::config::StorageEngine;
 use clp_rust_utils::dataset::DatasetName;
-use clp_rust_utils::task_io::query::aggregation::AggregateValue;
-use clp_rust_utils::task_io::query::aggregation::AggregationQuery;
+use clp_rust_utils::task_io::query::aggregation::AggregationPlan;
 use spider_tdl::TaskContext;
 use spider_tdl::TdlError;
 use spider_tdl::task;
@@ -18,75 +17,33 @@ use crate::task::utils::into_tdl_error;
 use crate::velox;
 use crate::velox::ArchiveRequest;
 
-/// Defines the task for each number of aggregates. A task's outputs are the archive's values, in
-/// the order of the query's aggregates.
-macro_rules! define_aggregation_tasks {
-    ($($task:ident, $name:literal, $num_aggregates:literal => ($($output:ident),+);)+) => {
-        $(
-            #[task(name = $name)]
-            pub fn $task(
-                ctx: TaskContext,
-                query: AggregationQuery,
-                dataset: DatasetName,
-                archive_uuid: ArchiveUuid,
-            ) -> Result<($($output,)+), TdlError> {
-                run_task::<$num_aggregates>(&ctx, &query, &dataset, archive_uuid).map(Into::into)
-            }
-        )+
-    };
+#[task(name = "query::clp_s_aggregate")]
+pub fn clp_s_aggregate_task(
+    ctx: TaskContext,
+    plan: AggregationPlan,
+    dataset: DatasetName,
+    archive_uuid: ArchiveUuid,
+) -> Result<(), TdlError> {
+    run_task(&ctx, &plan, &dataset, archive_uuid)
 }
 
-define_aggregation_tasks! {
-    clp_s_aggregate_1_task, "query::clp_s_aggregate_1", 1 => (AggregateValue);
-    clp_s_aggregate_2_task, "query::clp_s_aggregate_2", 2 => (AggregateValue, AggregateValue);
-    clp_s_aggregate_3_task, "query::clp_s_aggregate_3", 3 => (
-        AggregateValue, AggregateValue, AggregateValue
-    );
-    clp_s_aggregate_4_task, "query::clp_s_aggregate_4", 4 => (
-        AggregateValue, AggregateValue, AggregateValue, AggregateValue
-    );
-    clp_s_aggregate_5_task, "query::clp_s_aggregate_5", 5 => (
-        AggregateValue, AggregateValue, AggregateValue, AggregateValue, AggregateValue
-    );
-    clp_s_aggregate_6_task, "query::clp_s_aggregate_6", 6 => (
-        AggregateValue, AggregateValue, AggregateValue, AggregateValue, AggregateValue,
-        AggregateValue
-    );
-    clp_s_aggregate_7_task, "query::clp_s_aggregate_7", 7 => (
-        AggregateValue, AggregateValue, AggregateValue, AggregateValue, AggregateValue,
-        AggregateValue, AggregateValue
-    );
-    clp_s_aggregate_8_task, "query::clp_s_aggregate_8", 8 => (
-        AggregateValue, AggregateValue, AggregateValue, AggregateValue, AggregateValue,
-        AggregateValue, AggregateValue, AggregateValue
-    );
-}
-
-/// Aggregates one archive and logs the outcome.
-///
-/// # Type Parameters
-///
-/// * `NUM_AGGREGATES` - The number of the task's outputs.
-///
-/// # Returns
-///
-/// The archive's values, in the order of the query's aggregates, on success.
+/// Aggregates one archive, contributes its values to the plan's aggregators and logs the outcome.
 ///
 /// # Errors
 ///
 /// ## Forwarded from calls
 ///
 /// * [`aggregate_archive`]'s errors, as [`TdlError`].
-fn run_task<const NUM_AGGREGATES: usize>(
+fn run_task(
     ctx: &TaskContext,
-    query: &AggregationQuery,
+    plan: &AggregationPlan,
     dataset: &DatasetName,
     archive_uuid: ArchiveUuid,
-) -> Result<[AggregateValue; NUM_AGGREGATES], TdlError> {
+) -> Result<(), TdlError> {
     aggregate_archive(
         ctx,
         spider_task_executor_config(),
-        query,
+        plan,
         dataset,
         archive_uuid,
     )
@@ -103,15 +60,7 @@ fn run_task<const NUM_AGGREGATES: usize>(
     .map_err(into_tdl_error)
 }
 
-/// Aggregates one archive with Velox.
-///
-/// # Type Parameters
-///
-/// * `NUM_AGGREGATES` - The number of values to return.
-///
-/// # Returns
-///
-/// The archive's values, in the order of the query's aggregates, on success.
+/// Aggregates one archive with Velox and contributes its values to the plan's aggregators.
 ///
 /// # Errors
 ///
@@ -119,26 +68,27 @@ fn run_task<const NUM_AGGREGATES: usize>(
 ///
 /// * [`anyhow::Error`] if:
 ///   * the configured storage engine isn't [`StorageEngine::ClpS`];
-///   * the archives aren't on a filesystem;
-///   * the archive's path isn't valid Unicode; or
-///   * the query doesn't have `NUM_AGGREGATES` aggregates.
+///   * the archives aren't on a filesystem; or
+///   * the archive's path isn't valid Unicode.
 ///
 /// ## Forwarded from calls
 ///
+/// * [`AggregationPlan::aggregator_id`]'s errors.
 /// * [`velox::library`]'s errors.
 /// * [`velox::VeloxLibrary::aggregate_archive`]'s errors.
+/// * [`TaskContext::set_aggregator_update`]'s errors.
 ///
 /// # Panics
 ///
 /// Panics if the library returns another number of values than the query has aggregates (should be
 /// unreachable).
-fn aggregate_archive<const NUM_AGGREGATES: usize>(
+fn aggregate_archive(
     ctx: &TaskContext,
     config: &SpiderTaskExecutorConfig,
-    query: &AggregationQuery,
+    plan: &AggregationPlan,
     dataset: &DatasetName,
     archive_uuid: ArchiveUuid,
-) -> anyhow::Result<[AggregateValue; NUM_AGGREGATES]> {
+) -> anyhow::Result<()> {
     anyhow::ensure!(
         StorageEngine::ClpS == config.package.storage_engine,
         "aggregation requires the `clp-s` storage engine"
@@ -150,11 +100,12 @@ fn aggregate_archive<const NUM_AGGREGATES: usize>(
         ),
         "aggregation supports only archives on a filesystem"
     );
-    let num_aggregates = query.aggregates().len();
-    anyhow::ensure!(
-        NUM_AGGREGATES == num_aggregates,
-        "the task returns {NUM_AGGREGATES} values, but the query has {num_aggregates} aggregates"
-    );
+    let query = &plan.query;
+    let aggregator_ids = query
+        .aggregates()
+        .iter()
+        .map(|aggregate| plan.aggregator_id(aggregate))
+        .collect::<Result<Vec<_>, _>>()?;
 
     tracing::info!(
         job_id = % ctx.job_id(),
@@ -180,6 +131,14 @@ fn aggregate_archive<const NUM_AGGREGATES: usize>(
         archive_id: &archive_id,
         query,
     })?;
+    assert_eq!(
+        aggregates.values.len(),
+        aggregator_ids.len(),
+        "the library returns one value per aggregate"
+    );
+    for (aggregator_id, value) in aggregator_ids.into_iter().zip(aggregates.values) {
+        ctx.set_aggregator_update(aggregator_id, value)?;
+    }
 
     let stats = aggregates.stats;
     tracing::info!(
@@ -207,10 +166,7 @@ fn aggregate_archive<const NUM_AGGREGATES: usize>(
         max_free_memory = library.max_free_memory(),
         "CLP archive aggregation task completed successfully."
     );
-    Ok(aggregates
-        .values
-        .try_into()
-        .expect("the library returns one value per aggregate"))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -225,19 +181,24 @@ mod tests {
     use clp_rust_utils::dataset::NonEmptyDatasetNames;
     use clp_rust_utils::job_config::SearchQuery;
     use clp_rust_utils::job_config::TimeRange;
+    use clp_rust_utils::task_io::query::SelectedArchive;
     use clp_rust_utils::task_io::query::aggregation::Aggregate;
     use clp_rust_utils::task_io::query::aggregation::AggregateColumn;
     use clp_rust_utils::task_io::query::aggregation::AggregateColumnType;
+    use clp_rust_utils::task_io::query::aggregation::AggregationPlan;
     use clp_rust_utils::task_io::query::aggregation::AggregationQuery;
     use clp_rust_utils::task_io::query::aggregation::MAX_NUM_AGGREGATES;
     use clp_rust_utils::types::non_empty_string::ExpectedNonEmpty;
     use non_empty_string::NonEmptyString;
+    use spider_core::task::AggregatorId;
+    use spider_core::task::AggregatorUpdateValue;
+    use spider_core::task::AggregatorUpdates;
     use spider_core::task::TaskContext;
+    use spider_core::task::TimeoutPolicy;
     use spider_core::types::id::JobId;
     use spider_core::types::id::ResourceGroupId;
     use spider_core::types::id::TaskId;
     use spider_core::types::io::TaskInputsSerializer;
-    use spider_core::types::io::TaskOutput;
     use spider_core::types::io::TaskOutputsSerializer;
     use spider_tdl::ExecutionSuccessOutcome;
     use spider_tdl::TdlError;
@@ -254,10 +215,10 @@ mod tests {
         not(target_arch = "x86_64"),
         ignore = "the Velox library needs an x86-64 CPU"
     )]
-    fn registered_tasks_report_the_values_of_the_archive_or_fail() -> anyhow::Result<()> {
+    fn registered_task_updates_the_aggregators_of_the_plan() -> anyhow::Result<()> {
         if !is_child() {
             return run_in_child_process(
-                "registered_tasks_report_the_values_of_the_archive_or_fail",
+                "registered_task_updates_the_aggregators_of_the_plan",
                 FS_CONFIG,
                 true,
             );
@@ -269,44 +230,86 @@ mod tests {
                 .map(|index| format!("int64 {index}"))
                 .collect();
             fs::write(&archive_path, format!("values {}", values.join(" ")))?;
-            let outputs = execute(num_aggregates, vec![Aggregate::CountAll; num_aggregates])?
-                .expect("the archive has a value for each aggregate");
-            let outputs: Vec<i64> = outputs
-                .iter()
-                .map(|output| rmp_serde::from_slice(output))
-                .collect::<Result<_, _>>()?;
-            assert!(
-                outputs.iter().copied().eq((0..).take(num_aggregates)),
-                "{outputs:?}"
+            let aggregates = distinct_counts(num_aggregates);
+            assert_eq!(
+                execute(&plan(aggregates.clone())?, u32::try_from(num_aggregates)?)?
+                    .expect("the archive has a value for each aggregate"),
+                (0..)
+                    .take(num_aggregates)
+                    .map(|index| {
+                        (
+                            AggregatorId::new(index),
+                            AggregatorUpdateValue::Int64(i64::from(index)),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            );
+
+            let first_id = 3;
+            let end_id = first_id + u32::try_from(num_aggregates)?;
+            let plan = AggregationPlan {
+                query: query(aggregates.clone())?,
+                aggregator_ids: aggregates
+                    .into_iter()
+                    .zip((first_id..end_id).rev().map(AggregatorId::new))
+                    .collect(),
+            };
+            assert_eq!(
+                execute(&plan, end_id)?.expect("the job can use all aggregators"),
+                (first_id..end_id)
+                    .map(|id| {
+                        (
+                            AggregatorId::new(id),
+                            AggregatorUpdateValue::Int64(i64::from(end_id - 1 - id)),
+                        )
+                    })
+                    .collect::<Vec<_>>()
             );
         }
 
-        fs::write(&archive_path, "values null float64 0.5")?;
+        fs::write(&archive_path, "values null float64 0.5 null")?;
         let column = AggregateColumn {
             path: NonEmptyString::from_static_str("a"),
             column_type: AggregateColumnType::Double,
         };
-        let outputs = execute(
-            2,
-            vec![Aggregate::Min(column.clone()), Aggregate::Sum(column)],
-        )?
-        .expect("NULL is a value of a minimum");
-        assert_eq!(rmp_serde::from_slice::<Option<f64>>(&outputs[0])?, None);
+        let min = Aggregate::Min(column.clone());
         assert_eq!(
-            rmp_serde::from_slice::<Option<f64>>(&outputs[1])?,
-            Some(0.5)
+            execute(&plan(vec![min.clone(), Aggregate::Sum(column), min])?, 2)?
+                .expect("NULL is a value of a minimum"),
+            [
+                (AggregatorId::new(0), AggregatorUpdateValue::Null),
+                (AggregatorId::new(1), AggregatorUpdateValue::Float64(0.5)),
+            ]
         );
 
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(target_arch = "x86_64"),
+        ignore = "the Velox library needs an x86-64 CPU"
+    )]
+    fn archive_or_plan_that_cannot_be_used_fails_the_task() -> anyhow::Result<()> {
+        if !is_child() {
+            return run_in_child_process(
+                "archive_or_plan_that_cannot_be_used_fails_the_task",
+                FS_CONFIG,
+                true,
+            );
+        }
+
+        let archive_path = archive_path()?;
         fs::write(&archive_path, "status ARCHIVE_READ a table is cut off")?;
         assert_eq!(
-            execution_error(1, 1)?,
+            execution_error(&plan(vec![Aggregate::CountAll])?)?,
             format!(
                 "failed to aggregate archive {ARCHIVE_UUID} of dataset `default`: ARCHIVE_READ: a \
                  table is cut off"
             )
         );
         fs::write(&archive_path, "values null")?;
-        let error = execution_error(1, 1)?;
+        let error = execution_error(&plan(vec![Aggregate::CountAll])?)?;
         assert!(
             error.ends_with(
                 ": the Velox library returned an invalid value: `count(*)` has no value, although \
@@ -315,13 +318,28 @@ mod tests {
             "{error}"
         );
         fs::write(&archive_path, "values int64 1 int64 2")?;
-        let error = execution_error(1, 2)?;
+        let mut incomplete_plan = plan(distinct_counts(2))?;
+        incomplete_plan
+            .aggregator_ids
+            .remove(&distinct_counts(2)[1]);
+        let error = execution_error(&incomplete_plan)?;
         assert!(
-            error.contains("returns 1 values, but the query has 2 aggregates"),
+            error.ends_with(": the plan has no aggregator for `count(c1:bigint)`"),
             "{error}"
         );
+        let result = execute(&plan(distinct_counts(2))?, 1)?;
+        assert!(
+            matches!(
+                result,
+                Err(TdlError::UnknownAggregator {
+                    aggregator,
+                    num_aggregators: 1,
+                }) if AggregatorId::new(1) == aggregator
+            ),
+            "{result:?}"
+        );
         fs::remove_file(&archive_path)?;
-        let error = execution_error(1, 1)?;
+        let error = execution_error(&plan(vec![Aggregate::CountAll])?)?;
         assert!(
             error.contains("ARCHIVE_READ: can't open the archive"),
             "{error}"
@@ -340,7 +358,7 @@ mod tests {
         }
 
         fs::write(archive_path()?, "values int64 1")?;
-        let error = execution_error(1, 1)?;
+        let error = execution_error(&plan(vec![Aggregate::CountAll])?)?;
         assert!(
             error.contains("this worker was built without Velox"),
             "{error}"
@@ -359,7 +377,7 @@ mod tests {
             );
         }
 
-        let error = execution_error(1, 1)?;
+        let error = execution_error(&plan(vec![Aggregate::CountAll])?)?;
         assert!(
             error.contains("aggregation supports only archives on a filesystem"),
             "{error}"
@@ -377,7 +395,7 @@ mod tests {
             );
         }
 
-        let error = execution_error(1, 1)?;
+        let error = execution_error(&plan(vec![Aggregate::CountAll])?)?;
         assert!(
             error.contains("aggregation requires the `clp-s` storage engine"),
             "{error}"
@@ -453,38 +471,36 @@ mod tests {
             .join(ARCHIVE_UUID))
     }
 
-    /// Executes the registered task with `num_outputs` outputs for the archive.
-    ///
     /// # Returns
     ///
-    /// The serialized outputs of the task, or the task's error, on success.
+    /// The numbers of values in `num_aggregates` different columns, `c0`, `c1` and so on.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a column has no name (should be unreachable).
+    fn distinct_counts(num_aggregates: usize) -> Vec<Aggregate> {
+        (0..num_aggregates)
+            .map(|index| {
+                Aggregate::Count(AggregateColumn {
+                    path: NonEmptyString::new(format!("c{index}")).expect("the path isn't empty"),
+                    column_type: AggregateColumnType::Bigint,
+                })
+            })
+            .collect()
+    }
+
+    /// # Returns
+    ///
+    /// A query for `aggregates` over all events of the default dataset on success.
     ///
     /// # Errors
     ///
     /// ## Forwarded from calls
     ///
-    /// * [`crate::common::init_config`]'s errors.
-    /// * [`crate::common::init_clp_home`]'s errors.
     /// * [`NonEmptyDatasetNames::try_from`]'s errors.
     /// * [`AggregationQuery::new`]'s errors.
-    /// * [`TaskInputsSerializer::append_serialize`]'s errors.
-    /// * [`str::parse`]'s errors.
-    /// * [`TaskContext::new`]'s errors.
-    /// * [`rmp_serde::to_vec`]'s errors.
-    /// * [`ExecutionSuccessOutcome::from_wire`]'s errors.
-    /// * [`TaskOutputsSerializer::deserialize`]'s errors.
-    /// * [`rmp_serde::from_slice`]'s errors.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the task isn't registered.
-    fn execute(
-        num_outputs: usize,
-        aggregates: Vec<Aggregate>,
-    ) -> anyhow::Result<Result<Vec<TaskOutput>, TdlError>> {
-        crate::common::init_config()?;
-        crate::common::init_clp_home()?;
-        let query = AggregationQuery::new(
+    fn query(aggregates: Vec<Aggregate>) -> anyhow::Result<AggregationQuery> {
+        Ok(AggregationQuery::new(
             SearchQuery {
                 datasets: NonEmptyDatasetNames::try_from(vec![DatasetName::default()])?,
                 query_string: NonEmptyString::from_static_str("*"),
@@ -492,9 +508,69 @@ mod tests {
                 ignore_case: false,
             },
             aggregates,
-        )?;
+        )?)
+    }
+
+    /// # Returns
+    ///
+    /// The plan that the client makes for `aggregates` over the archive on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`query`]'s errors.
+    /// * [`str::parse`]'s errors.
+    /// * [`AggregationQuery::build_graph`]'s errors.
+    fn plan(aggregates: Vec<Aggregate>) -> anyhow::Result<AggregationPlan> {
+        let archive = SelectedArchive {
+            dataset: DatasetName::default(),
+            uuid: ARCHIVE_UUID.parse()?,
+            end_timestamp_millisecs: 0,
+            timeout_policy: TimeoutPolicy::default(),
+        };
+        let (plan, ..) = query(aggregates)?.build_graph(&[archive], 0)?;
+        Ok(plan)
+    }
+
+    /// Executes the registered task for the archive, in a job that can use `num_aggregators`
+    /// aggregators.
+    ///
+    /// # Returns
+    ///
+    /// The task's aggregator updates, or the task's error, on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`anyhow::Error`] if the task has outputs.
+    ///
+    /// ## Forwarded from calls
+    ///
+    /// * [`crate::common::init_config`]'s errors.
+    /// * [`crate::common::init_clp_home`]'s errors.
+    /// * [`TaskInputsSerializer::append_serialize`]'s errors.
+    /// * [`str::parse`]'s errors.
+    /// * [`TaskContext::new`]'s errors.
+    /// * [`TaskContext::with_num_aggregators`]'s errors.
+    /// * [`rmp_serde::to_vec`]'s errors.
+    /// * [`ExecutionSuccessOutcome::from_wire`]'s errors.
+    /// * [`TaskOutputsSerializer::deserialize`]'s errors.
+    /// * [`AggregatorUpdates::from_bytes`]'s errors.
+    /// * [`rmp_serde::from_slice`]'s errors.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the task isn't registered.
+    fn execute(
+        plan: &AggregationPlan,
+        num_aggregators: u32,
+    ) -> anyhow::Result<Result<Vec<(AggregatorId, AggregatorUpdateValue)>, TdlError>> {
+        crate::common::init_config()?;
+        crate::common::init_clp_home()?;
         let mut inputs = TaskInputsSerializer::new();
-        inputs.append_serialize(&query)?;
+        inputs.append_serialize(plan)?;
         inputs.append_serialize(&DatasetName::default())?;
         inputs.append_serialize(&ARCHIVE_UUID.parse::<ArchiveUuid>()?)?;
         let context = TaskContext::new(
@@ -503,22 +579,26 @@ mod tests {
             0,
             ResourceGroupId::random(),
             None,
-        )?;
+        )?
+        .with_num_aggregators(num_aggregators)?;
         let result = crate::__SPIDER_TDL_REGISTRY
-            .get(format!("query::clp_s_aggregate_{num_outputs}").as_str())
+            .get("query::clp_s_aggregate")
             .expect("the task must be registered")
             .execute_raw(&rmp_serde::to_vec(&context)?, &inputs.release());
         Ok(match result {
             Ok(outcome) => {
                 let outcome = ExecutionSuccessOutcome::from_wire(outcome)?;
-                Ok(TaskOutputsSerializer::deserialize(outcome.outputs())?)
+                let outputs = TaskOutputsSerializer::deserialize(outcome.outputs())?;
+                anyhow::ensure!(outputs.is_empty(), "the task has outputs: {outputs:?}");
+                let updates = outcome.serialized_aggregator_updates();
+                Ok(AggregatorUpdates::from_bytes(updates)?.as_slice().to_vec())
             }
             Err(error) => Err(rmp_serde::from_slice(&error)?),
         })
     }
 
-    /// Executes the registered task with `num_outputs` outputs for a query that counts all events
-    /// `num_aggregates` times, which must fail.
+    /// Executes the registered task for a plan with which it must fail, in a job that can use the
+    /// aggregators of [`MAX_NUM_AGGREGATES`] aggregates.
     ///
     /// # Returns
     ///
@@ -532,9 +612,10 @@ mod tests {
     ///
     /// ## Forwarded from calls
     ///
+    /// * [`u32::try_from`]'s errors.
     /// * [`execute`]'s errors.
-    fn execution_error(num_outputs: usize, num_aggregates: usize) -> anyhow::Result<String> {
-        match execute(num_outputs, vec![Aggregate::CountAll; num_aggregates])? {
+    fn execution_error(plan: &AggregationPlan) -> anyhow::Result<String> {
+        match execute(plan, u32::try_from(MAX_NUM_AGGREGATES)?)? {
             Err(TdlError::ExecutionError(message)) => Ok(message),
             result => anyhow::bail!("expected an execution error, got {result:?}"),
         }
