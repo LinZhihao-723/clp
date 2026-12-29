@@ -20,6 +20,7 @@ use clp_rust_utils::task_io::query::aggregation::Aggregate;
 use clp_rust_utils::task_io::query::aggregation::AggregateColumnType;
 use clp_rust_utils::task_io::query::aggregation::AggregateFunction;
 use clp_rust_utils::task_io::query::aggregation::AggregateValue;
+use clp_rust_utils::task_io::query::aggregation::AggregationEngine;
 use clp_rust_utils::task_io::query::aggregation::MAX_NUM_AGGREGATES;
 use clp_rust_utils::task_io::query::aggregation::RowFilter;
 use clp_rust_utils::types::non_empty_string::ExpectedNonEmpty;
@@ -83,7 +84,11 @@ struct Cli {
     #[arg(long)]
     ignore_case: bool,
 
-    /// What filters the rows: `velox`, or `clp-s` for comparison.
+    /// What aggregates the archives: `velox`, `datafusion` or `loop`.
+    #[arg(long, value_name = "ENGINE", default_value_t)]
+    engine: AggregationEngine,
+
+    /// What filters the rows: `velox`, which stands for the engine, or `clp-s` for comparison.
     #[arg(long, value_name = "FILTER", default_value_t)]
     row_filter: RowFilter,
 
@@ -104,6 +109,7 @@ struct Cli {
             "begin_ts",
             "end_ts",
             "ignore_case",
+            "engine",
             "row_filter",
         ]
     )]
@@ -133,6 +139,7 @@ impl Cli {
             query_string: self.query.clone(),
             time_range: TimeRange::new(self.begin_ts, self.end_ts)?,
             ignore_case: self.ignore_case,
+            engine: self.engine,
             row_filter: self.row_filter,
             timeout_secs: self.timeout_secs,
         }))
@@ -184,6 +191,9 @@ struct StdinRequest {
     ignore_case: bool,
 
     #[serde(default)]
+    engine: AggregationEngine,
+
+    #[serde(default)]
     row_filter: RowFilter,
 
     #[serde(default)]
@@ -216,6 +226,7 @@ impl StdinRequest {
                 .unwrap_or_else(|| NonEmptyString::from_static_str("*")),
             time_range: TimeRange::new(self.begin_ts, self.end_ts)?,
             ignore_case: self.ignore_case,
+            engine: self.engine,
             row_filter: self.row_filter,
             timeout_secs: self.timeout_secs.or(options.timeout_secs),
         })
@@ -685,6 +696,7 @@ mod tests {
     use clp_rust_utils::task_io::query::aggregation::AggregateColumn;
     use clp_rust_utils::task_io::query::aggregation::AggregateColumnType;
     use clp_rust_utils::task_io::query::aggregation::AggregateValue;
+    use clp_rust_utils::task_io::query::aggregation::AggregationEngine;
     use clp_rust_utils::task_io::query::aggregation::RowFilter;
     use clp_rust_utils::types::non_empty_string::ExpectedNonEmpty;
     use non_empty_string::NonEmptyString;
@@ -882,6 +894,7 @@ mod tests {
             query_string: NonEmptyString::from_static_str("*"),
             time_range: TimeRange::default(),
             ignore_case: false,
+            engine: AggregationEngine::Velox,
             row_filter: RowFilter::Velox,
             timeout_secs: None,
         };
@@ -902,6 +915,8 @@ mod tests {
                 "--end-ts",
                 "6",
                 "--ignore-case",
+                "--engine",
+                "loop",
                 "--row-filter",
                 "clp-s",
                 "--timeout-secs",
@@ -914,6 +929,7 @@ mod tests {
                 query_string: NonEmptyString::from_static_str("c: 1"),
                 time_range: TimeRange::new(Some(-5), Some(6))?,
                 ignore_case: true,
+                engine: AggregationEngine::Loop,
                 row_filter: RowFilter::ClpS,
                 timeout_secs: NonZeroU64::new(7),
             })
@@ -940,6 +956,14 @@ mod tests {
             (&["--stdin", "--begin-ts", "1"], ErrorKind::ArgumentConflict),
             (&["--stdin", "--end-ts", "1"], ErrorKind::ArgumentConflict),
             (&["--stdin", "--ignore-case"], ErrorKind::ArgumentConflict),
+            (
+                &["--stdin", "--engine", "velox"],
+                ErrorKind::ArgumentConflict,
+            ),
+            (
+                &["--aggregate", "count(*)", "--engine", "presto"],
+                ErrorKind::ValueValidation,
+            ),
             (
                 &["--stdin", "--row-filter", "velox"],
                 ErrorKind::ArgumentConflict,
@@ -988,6 +1012,8 @@ mod tests {
                 r#"{"aggregates":["sum(a)","min(b)"],"query":"c: 1","begin_ts":1,"#,
                 r#""end_ts":null,"ignore_case":true,"row_filter":"clp-s","timeout_secs":7}"#,
             ),
+            r#"{"aggregates":["count(*)"],"engine":"datafusion"}"#,
+            r#"{"aggregates":["count(*)"],"engine":"presto"}"#,
         ]
         .join("\n");
         let (outcome, lines, requests) =
@@ -1008,7 +1034,9 @@ mod tests {
                 "failed",
                 "failed",
                 "failed",
-                "succeeded"
+                "succeeded",
+                "succeeded",
+                "failed"
             ]
         );
         assert!(lines[3].contains("unknown field `dataset`"), "{}", lines[3]);
@@ -1021,6 +1049,7 @@ mod tests {
                     query_string: NonEmptyString::from_static_str("*"),
                     time_range: TimeRange::default(),
                     ignore_case: false,
+                    engine: AggregationEngine::Velox,
                     row_filter: RowFilter::Velox,
                     timeout_secs: NonZeroU64::new(60),
                 },
@@ -1030,8 +1059,19 @@ mod tests {
                     query_string: NonEmptyString::from_static_str("c: 1"),
                     time_range: TimeRange::new(Some(1), None)?,
                     ignore_case: true,
+                    engine: AggregationEngine::Velox,
                     row_filter: RowFilter::ClpS,
                     timeout_secs: NonZeroU64::new(7),
+                },
+                AggregationRequest {
+                    dataset: DatasetName::default(),
+                    aggregates: vec!["count(*)".parse()?],
+                    query_string: NonEmptyString::from_static_str("*"),
+                    time_range: TimeRange::default(),
+                    ignore_case: false,
+                    engine: AggregationEngine::DataFusion,
+                    row_filter: RowFilter::Velox,
+                    timeout_secs: NonZeroU64::new(60),
                 },
             ]
         );

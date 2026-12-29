@@ -1,4 +1,4 @@
-//! Stand-ins for the results cache and for the library that aggregates with Velox, for tests.
+//! Stand-ins for the results cache and for the libraries that aggregations use, for tests.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -23,34 +23,26 @@ use mongodb::bson::doc;
 ///
 /// # Errors
 ///
-/// ## Returned directly
+/// ## Forwarded from calls
 ///
-/// * [`anyhow::Error`] if the compiler fails.
+/// * [`build_stub`]'s errors.
+pub fn build_velox_stub(directory: &Path, name: &str, flags: &[&str]) -> anyhow::Result<PathBuf> {
+    build_stub(directory, name, flags, "clp-velox", "velox_stub.c")
+}
+
+/// Builds a stand-in for the library that reads the columns of archives in `directory`.
+///
+/// # Returns
+///
+/// The path of the library on success.
+///
+/// # Errors
 ///
 /// ## Forwarded from calls
 ///
-/// * [`Command::status`]'s errors.
-pub fn build_velox_stub(directory: &Path, name: &str, flags: &[&str]) -> anyhow::Result<PathBuf> {
-    let component = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let path = directory.join(format!("lib{name}.so"));
-    let status = Command::new("cc")
-        .args([
-            "-std=gnu11",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-shared",
-            "-fPIC",
-        ])
-        .args(flags)
-        .arg("-I")
-        .arg(component.join("../clp-velox/include"))
-        .arg("-o")
-        .arg(&path)
-        .arg(component.join("tests/velox_stub.c"))
-        .status()?;
-    anyhow::ensure!(status.success(), "failed to compile the stand-in: {status}");
-    Ok(path)
+/// * [`build_stub`]'s errors.
+pub fn build_columns_stub(directory: &Path, name: &str, flags: &[&str]) -> anyhow::Result<PathBuf> {
+    build_stub(directory, name, flags, "clp-columns", "columns_stub.c")
 }
 
 /// Starts a stand-in for a results cache that holds hits with the given timestamps for each query
@@ -197,4 +189,48 @@ fn aggregate_hits(
             "nth_timestamp_millisecs": nth_timestamp_millisecs,
         }
     }))
+}
+
+/// Builds a stand-in for the library of `component` in `directory`.
+///
+/// # Returns
+///
+/// The path of the library on success.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`anyhow::Error`] if the compiler fails.
+///
+/// ## Forwarded from calls
+///
+/// * [`Command::status`]'s errors.
+fn build_stub(
+    directory: &Path,
+    name: &str,
+    flags: &[&str],
+    component: &str,
+    source: &str,
+) -> anyhow::Result<PathBuf> {
+    let package = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let path = directory.join(format!("lib{name}.so"));
+    let status = Command::new("cc")
+        .args([
+            "-std=gnu11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-shared",
+            "-fPIC",
+        ])
+        .args(flags)
+        .arg("-I")
+        .arg(package.join("..").join(component).join("include"))
+        .arg("-o")
+        .arg(&path)
+        .arg(package.join("tests").join(source))
+        .status()?;
+    anyhow::ensure!(status.success(), "failed to compile the stand-in: {status}");
+    Ok(path)
 }

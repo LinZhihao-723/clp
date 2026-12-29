@@ -1,0 +1,95 @@
+version: "3"
+
+set: ["u", "pipefail"]
+shopt: ["globstar"]
+
+vars:
+  G_CLP_COLUMNS_BUILD_DIR: "{{.G_BUILD_DIR}}/clp-columns"
+  G_CLP_COLUMNS_CMAKE_BUILD_DIR: "{{.G_CLP_COLUMNS_BUILD_DIR}}/cmake"
+  G_CLP_COLUMNS_COMPONENT_DIR: "{{.G_COMPONENTS_DIR}}/clp-columns"
+
+  # A command to run the builds and tests with, such as a script that limits their memory.
+  RUN: >-
+    {{default "" .RUN}}
+
+  # The output directory of the dependencies' scripts. Set it to reuse a finished build.
+  V: >-
+    {{default (printf "%s/clp-velox/deps" .G_BUILD_DIR) .V}}
+
+  # The Velox library that the tests compare the results with.
+  VELOX_LIBRARY: >-
+    {{default (printf "%s/clp-velox/libclp_velox.so" .G_BUILD_DIR) .VELOX_LIBRARY}}
+
+tasks:
+  # Builds the dependencies as position-independent libraries with the scripts of `clp-velox`, but
+  # neither Velox nor what only Velox needs.
+  deps:
+    env:
+      JOBS: "{{.G_CPP_MAX_PARALLELISM_PER_BUILD_TASK}}"
+      V: "{{.V}}"
+    dir: "{{.G_COMPONENTS_DIR}}/clp-velox/deps"
+    status:
+      - "test -e '{{.V}}/install/lib/libzstd.a'"
+      - "./check-recipe.sh"
+    cmds:
+      - "./fetch.sh"
+      # NOTE: `zstd` must be the last one, because `status` looks for it.
+      - >-
+        {{.RUN}} ./build-deps.sh
+        absl boost fast-float fmt simdjson antlr4 catch2 date log-surgeon msgpack-cxx nlohmann_json
+        protobuf opentelemetry-cpp spdlog xxhash ystdlib zstd
+
+  # Builds `libclp_columns.so`, without symbols that aren't needed at run time.
+  build:
+    vars:
+      LIBRARY: "{{.G_CLP_COLUMNS_BUILD_DIR}}/libclp_columns.so"
+    cmds:
+      - task: "configure"
+        vars:
+          BUILD_TESTING: "OFF"
+      - task: "cmake-build"
+        vars:
+          TARGET: "clp_columns"
+      - "strip -o '{{.LIBRARY}}' '{{.G_CLP_COLUMNS_CMAKE_BUILD_DIR}}/libclp_columns.so'"
+
+  # Runs the unit tests, which need `VELOX_LIBRARY`.
+  test:
+    cmds:
+      - task: "configure"
+        vars:
+          BUILD_TESTING: "ON"
+      - task: "cmake-build"
+        vars:
+          TARGET: "all"
+      - >-
+        {{.RUN}} ctest --test-dir '{{.G_CLP_COLUMNS_CMAKE_BUILD_DIR}}' --output-on-failure
+
+  configure:
+    internal: true
+    requires:
+      vars: ["BUILD_TESTING"]
+    deps:
+      - ":codegen:clp-s-generate-parsers"
+      - "deps"
+    cmds:
+      # NOTE: `--fresh` forgets the libraries that CMake found in another `V`.
+      - >-
+        PATH='{{.V}}/tools/usr/bin':"$PATH" cmake
+        --fresh
+        -G Ninja
+        -S '{{.G_CLP_COLUMNS_COMPONENT_DIR}}'
+        -B '{{.G_CLP_COLUMNS_CMAKE_BUILD_DIR}}'
+        -DCLP_COLUMNS_BUILD_TESTING={{.BUILD_TESTING}}
+        -DCLP_COLUMNS_DEPS_PREFIX='{{.V}}/install'
+        -DCLP_COLUMNS_VELOX_LIBRARY='{{.VELOX_LIBRARY}}'
+
+  cmake-build:
+    internal: true
+    requires:
+      vars: ["TARGET"]
+    cmds:
+      - >-
+        {{.RUN}} cmake
+        --build '{{.G_CLP_COLUMNS_CMAKE_BUILD_DIR}}'
+        --parallel '{{.G_CPP_MAX_PARALLELISM_PER_BUILD_TASK}}'
+        --target '{{.TARGET}}'

@@ -8,8 +8,11 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 anyhow = { workspace = true }
+arrow-array = { workspace = true, features = ["ffi"] }
+arrow-schema = { workspace = true }
 aws-config = { workspace = true }
 aws-sdk-s3 = { workspace = true }
+clp-aggregation-engine = { workspace = true }
 clp-db = { workspace = true }
 clp-rust-utils = { workspace = true }
 const_format = { workspace = true }

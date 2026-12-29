@@ -35,6 +35,12 @@ pub enum Error {
     #[error("an aggregation needs 1 to {MAX_NUM_AGGREGATES} aggregates, got {num_aggregates}")]
     InvalidNumAggregates { num_aggregates: usize },
 
+    #[error("the engine `{engine}` can't filter the rows with `{row_filter}`")]
+    IncompatibleRowFilter {
+        engine: AggregationEngine,
+        row_filter: RowFilter,
+    },
+
     #[error("the plan has no aggregator for `{aggregate}`")]
     MissingAggregator { aggregate: Aggregate },
 
@@ -76,6 +82,7 @@ pub struct AggregationQuery {
     query: SearchQuery,
     aggregates: Vec<Aggregate>,
     row_filter: RowFilter,
+    engine: AggregationEngine,
 }
 
 impl AggregationQuery {
@@ -108,13 +115,31 @@ impl AggregationQuery {
             query,
             aggregates,
             row_filter: RowFilter::default(),
+            engine: AggregationEngine::default(),
         })
     }
 
-    #[must_use]
-    pub const fn with_row_filter(mut self, row_filter: RowFilter) -> Self {
+    /// # Returns
+    ///
+    /// The query with another engine and row filter on success.
+    ///
+    /// # Errors
+    ///
+    /// ## Returned directly
+    ///
+    /// * [`Error::IncompatibleRowFilter`] if only Velox can use the row filter, but `engine` isn't
+    ///   Velox.
+    pub fn with_engine(
+        mut self,
+        engine: AggregationEngine,
+        row_filter: RowFilter,
+    ) -> Result<Self, Error> {
+        if AggregationEngine::Velox != engine && RowFilter::ClpS == row_filter {
+            return Err(Error::IncompatibleRowFilter { engine, row_filter });
+        }
+        self.engine = engine;
         self.row_filter = row_filter;
-        self
+        Ok(self)
     }
 
     #[must_use]
@@ -130,6 +155,11 @@ impl AggregationQuery {
     #[must_use]
     pub const fn row_filter(&self) -> RowFilter {
         self.row_filter
+    }
+
+    #[must_use]
+    pub const fn engine(&self) -> AggregationEngine {
+        self.engine
     }
 
     /// Builds a job with one task per archive and one aggregator per distinct aggregate.
@@ -242,7 +272,7 @@ impl TryFrom<UncheckedAggregationQuery> for AggregationQuery {
     type Error = Error;
 
     fn try_from(value: UncheckedAggregationQuery) -> Result<Self, Self::Error> {
-        Ok(Self::new(value.query, value.aggregates)?.with_row_filter(value.row_filter))
+        Self::new(value.query, value.aggregates)?.with_engine(value.engine, value.row_filter)
     }
 }
 
@@ -324,6 +354,22 @@ impl AggregationPlan {
     }
 }
 
+/// What filters and aggregates the rows of each archive.
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, EnumString, Eq, PartialEq, Serialize, strum::Display,
+)]
+#[serde(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase")]
+pub enum AggregationEngine {
+    #[default]
+    Velox,
+
+    DataFusion,
+
+    /// A plain loop over the values. It only supports a few forms of queries.
+    Loop,
+}
+
 /// What evaluates the query's conditions for each row.
 #[derive(
     Clone, Copy, Debug, Default, Deserialize, EnumString, Eq, PartialEq, Serialize, strum::Display,
@@ -331,10 +377,11 @@ impl AggregationPlan {
 #[serde(rename_all = "kebab-case")]
 #[strum(serialize_all = "kebab-case")]
 pub enum RowFilter {
-    /// Only supports conditions on numbers, booleans and timestamps.
+    /// The engine. Only supports conditions on numbers, booleans and timestamps.
     #[default]
     Velox,
 
+    /// `clp-s`, only if the engine is [`AggregationEngine::Velox`].
     ClpS,
 }
 
@@ -568,6 +615,9 @@ struct UncheckedAggregationQuery {
 
     #[serde(default)]
     row_filter: RowFilter,
+
+    #[serde(default)]
+    engine: AggregationEngine,
 }
 
 #[cfg(test)]
@@ -589,6 +639,7 @@ mod tests {
     use super::AggregateColumnType;
     use super::AggregateFunction;
     use super::AggregateValue;
+    use super::AggregationEngine;
     use super::AggregationPlan;
     use super::AggregationQuery;
     use super::Error;
@@ -731,6 +782,7 @@ mod tests {
                     query: search_query(),
                     aggregates,
                     row_filter: RowFilter::default(),
+                    engine: AggregationEngine::default(),
                 },
             )?)
             .expect_err("the aggregates are invalid");
@@ -744,7 +796,9 @@ mod tests {
         let query = AggregationQuery::new(search_query(), vec![Aggregate::CountAll])?;
         assert_eq!(query.row_filter(), RowFilter::Velox);
         for (row_filter, name) in [(RowFilter::Velox, "velox"), (RowFilter::ClpS, "clp-s")] {
-            let query = query.clone().with_row_filter(row_filter);
+            let query = query
+                .clone()
+                .with_engine(AggregationEngine::Velox, row_filter)?;
             assert_eq!(
                 rmp_serde::from_slice::<AggregationQuery>(&rmp_serde::to_vec(&query)?)?,
                 query
@@ -759,6 +813,53 @@ mod tests {
             .as_object_mut()
             .expect("a query is an object")
             .remove("row_filter");
+        assert_eq!(serde_json::from_value::<AggregationQuery>(value)?, query);
+        Ok(())
+    }
+
+    #[test]
+    fn engine_reaches_the_task_and_is_velox_by_default() -> anyhow::Result<()> {
+        let query = AggregationQuery::new(search_query(), vec![Aggregate::CountAll])?;
+        assert_eq!(query.engine(), AggregationEngine::Velox);
+        for (engine, name) in [
+            (AggregationEngine::Velox, "velox"),
+            (AggregationEngine::DataFusion, "datafusion"),
+            (AggregationEngine::Loop, "loop"),
+        ] {
+            let query = query.clone().with_engine(engine, RowFilter::Velox)?;
+            assert_eq!(query.engine(), engine);
+            assert_eq!(
+                rmp_serde::from_slice::<AggregationQuery>(&rmp_serde::to_vec(&query)?)?,
+                query
+            );
+            assert_eq!(serde_json::to_value(&query)?["engine"], name);
+            assert_eq!(engine.to_string(), name);
+            assert_eq!(name.parse::<AggregationEngine>()?, engine);
+
+            let result = query.clone().with_engine(engine, RowFilter::ClpS);
+            let mut value = serde_json::to_value(&query)?;
+            value["row_filter"] = "clp-s".into();
+            let deserialized = serde_json::from_value::<AggregationQuery>(value);
+            if AggregationEngine::Velox == engine {
+                assert_eq!(deserialized?, result?);
+            } else {
+                let message = format!("the engine `{engine}` can't filter the rows with `clp-s`");
+                assert_eq!(
+                    result.expect_err("only Velox can do it").to_string(),
+                    message
+                );
+                assert_eq!(
+                    deserialized.expect_err("only Velox can do it").to_string(),
+                    message
+                );
+            }
+        }
+
+        let mut value = serde_json::to_value(&query)?;
+        value
+            .as_object_mut()
+            .expect("a query is an object")
+            .remove("engine");
         assert_eq!(serde_json::from_value::<AggregationQuery>(value)?, query);
         Ok(())
     }

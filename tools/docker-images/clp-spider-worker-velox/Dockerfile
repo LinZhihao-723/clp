@@ -3,4 +3,4 @@
 ARG CLP_SPIDER_WORKER_IMAGE
 FROM ${CLP_SPIDER_WORKER_IMAGE}
 
-COPY --link ./build/clp-velox/libclp_velox.so /opt/clp/lib/
+COPY --link ./build/clp-velox/libclp_velox.so ./build/clp-columns/libclp_columns.so /opt/clp/lib/

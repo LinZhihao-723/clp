@@ -461,7 +461,7 @@ type AggregateArchiveFunction = unsafe extern "C" fn(
 /// * `'data` - The lifetime of the string's bytes.
 #[derive(Clone, Copy)]
 #[repr(C)]
-struct RawString<'data> {
+pub struct RawString<'data> {
     data: *const c_char,
     size: u64,
     _data: PhantomData<&'data str>,
@@ -479,7 +479,7 @@ impl RawString<'_> {
     /// # Safety
     ///
     /// Unless `size` is 0, `data` must point to `size` bytes that don't change during the call.
-    unsafe fn to_string_lossy(self) -> String {
+    pub unsafe fn to_string_lossy(self) -> String {
         if 0 == self.size {
             return String::new();
         }
@@ -502,7 +502,7 @@ impl<'data> From<&'data str> for RawString<'data> {
 
 /// Mirror of `clp_velox_error`.
 #[repr(C)]
-struct RawError {
+pub struct RawError {
     message: *mut c_char,
     capacity: u64,
     size: u64,
@@ -510,10 +510,10 @@ struct RawError {
 
 /// Mirror of `clp_velox_init_options`.
 #[repr(C)]
-struct RawInitOptions {
-    log_level: i32,
-    reserved: i32,
-    max_free_memory: u64,
+pub struct RawInitOptions {
+    pub log_level: i32,
+    pub reserved: i32,
+    pub max_free_memory: u64,
 }
 
 /// Mirror of `clp_velox_archive`.
@@ -535,10 +535,19 @@ struct RawArchive<'request> {
 ///
 /// * `'request` - The lifetime of the path.
 #[repr(C)]
-struct RawColumn<'request> {
+pub struct RawColumn<'request> {
     path: RawString<'request>,
     column_type: i32,
     reserved: i32,
+}
+
+impl RawColumn<'_> {
+    /// # Returns
+    ///
+    /// The constant of the interface for the column's type.
+    pub const fn column_type(&self) -> i32 {
+        self.column_type
+    }
 }
 
 impl<'request> From<&'request AggregateColumn> for RawColumn<'request> {
@@ -623,7 +632,7 @@ const fn function_code(function: AggregateFunction) -> i32 {
 /// # Panics
 ///
 /// Panics if `len` doesn't fit in a [`u64`] (should be unreachable).
-fn raw_len(len: usize) -> u64 {
+pub fn raw_len(len: usize) -> u64 {
     u64::try_from(len).expect("a length has at most 64 bits")
 }
 
@@ -638,7 +647,7 @@ fn raw_len(len: usize) -> u64 {
 /// ## Returned directly
 ///
 /// * [`CallError`] if the status isn't [`STATUS_OK`].
-fn call<FunctionType: FnOnce(*mut RawError) -> i32>(
+pub fn call<FunctionType: FnOnce(*mut RawError) -> i32>(
     function: FunctionType,
 ) -> Result<(), CallError> {
     const MESSAGE_CAPACITY: usize = 4096;
@@ -709,14 +718,36 @@ fn check_cpu() -> Result<(), LoadError> {
 ///
 /// The CPU features that the library is compiled for, and whether the CPU has them.
 #[cfg(target_arch = "x86_64")]
-fn cpu_features() -> [(&'static str, bool); 6] {
+pub fn cpu_features() -> [(&'static str, bool); 6] {
+    use std::arch::x86_64::__cpuid;
+    use std::arch::x86_64::__cpuid_count;
+    use std::arch::x86_64::_xgetbv;
+
+    const EXTENDED: u32 = 0x8000_0000;
+    const AVX_STATE: u64 = 0b110;
+
+    let has_bit = |register: u32, bit: u32| 0 != register & (1 << bit);
+    let basic = __cpuid(1).ecx;
+    let extended = if 7 <= __cpuid(0).eax {
+        __cpuid_count(7, 0).ebx
+    } else {
+        0
+    };
+    let extra = if EXTENDED < __cpuid(EXTENDED).eax {
+        __cpuid(EXTENDED + 1).ecx
+    } else {
+        0
+    };
+    // SAFETY: bit 27 says that the instruction can be used.
+    let has_avx =
+        has_bit(basic, 27) && AVX_STATE == unsafe { _xgetbv(0) } & AVX_STATE && has_bit(basic, 28);
     [
-        ("avx", std::arch::is_x86_feature_detected!("avx")),
-        ("avx2", std::arch::is_x86_feature_detected!("avx2")),
-        ("bmi2", std::arch::is_x86_feature_detected!("bmi2")),
-        ("f16c", std::arch::is_x86_feature_detected!("f16c")),
-        ("fma", std::arch::is_x86_feature_detected!("fma")),
-        ("lzcnt", std::arch::is_x86_feature_detected!("lzcnt")),
+        ("avx", has_avx),
+        ("avx2", has_avx && has_bit(extended, 5)),
+        ("bmi2", has_bit(extended, 8)),
+        ("f16c", has_avx && has_bit(basic, 29)),
+        ("fma", has_avx && has_bit(basic, 12)),
+        ("lzcnt", has_bit(extra, 5)),
     ]
 }
 
@@ -759,6 +790,7 @@ mod tests {
     use clp_rust_utils::task_io::query::aggregation::AggregateColumn;
     use clp_rust_utils::task_io::query::aggregation::AggregateColumnType;
     use clp_rust_utils::task_io::query::aggregation::AggregateValue;
+    use clp_rust_utils::task_io::query::aggregation::AggregationEngine;
     use clp_rust_utils::task_io::query::aggregation::AggregationQuery;
     use clp_rust_utils::task_io::query::aggregation::RowFilter;
     use clp_rust_utils::types::non_empty_string::ExpectedNonEmpty;
@@ -913,7 +945,7 @@ mod tests {
                 Aggregate::Max(a),
             ],
         )?
-        .with_row_filter(RowFilter::ClpS);
+        .with_engine(AggregationEngine::Velox, RowFilter::ClpS)?;
         assert_eq!(
             archives.error("echo", &query)?.to_string(),
             "INTERNAL: source=FILESYSTEM id=the-id query=a: \"\u{e9}\" begin=-5 end=6 \
@@ -1084,6 +1116,22 @@ mod tests {
             load(&path).to_string(),
             "failed to initialize the Velox library: INTERNAL: the stub can't be initialized"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_features_are_those_of_the_system() -> anyhow::Result<()> {
+        let info = std::fs::read_to_string("/proc/cpuinfo")?;
+        let flags: Vec<_> = info
+            .lines()
+            .find(|line| line.starts_with("flags"))
+            .context("the system lists no flags")?
+            .split_whitespace()
+            .collect();
+        for (feature, is_supported) in cpu_features() {
+            let flag = if "lzcnt" == feature { "abm" } else { feature };
+            assert_eq!(is_supported, flags.contains(&flag), "{feature}");
+        }
         Ok(())
     }
 

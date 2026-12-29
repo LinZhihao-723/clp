@@ -4,6 +4,7 @@ set: ["u", "pipefail"]
 shopt: ["globstar"]
 
 includes:
+  clp-columns: "taskfiles/clp-columns.yaml"
   clp-velox: "taskfiles/clp-velox.yaml"
   codegen: "taskfiles/codegen.yaml"
   compose: "taskfiles/deployment/compose.yaml"
@@ -48,6 +49,10 @@ vars:
   G_PACKAGE_VERSION: "0.13.1-dev"
 
   # Build parameters
+  G_CLP_TDL_PACKAGE_BUILD_COMMAND: >-
+    cargo build --release -p clp-tdl-package --config
+    'target.x86_64-unknown-linux-gnu.rustflags=["-Ctarget-feature=+avx2,+bmi2,+f16c,+fma,+lzcnt"]'
+
   # NOTE: If CLP_CPP_MAX_PARALLELISM_PER_BUILD_TASK is set, it takes precedence. Otherwise, we cap
   # parallelism at min(cpu_count, memory_limit_GB / 2) with a floor of 1, so that each compilation
   # job gets at least 2 GB of memory. The computation is delegated to build-and-run-unit-tests.py
@@ -236,14 +241,14 @@ tasks:
     cmd: |-
       . "{{.G_RUST_TOOLCHAIN_ENV_FILE}}"
       cargo build --release --bins
-      cargo build --release -p clp-tdl-package
+      {{.G_CLP_TDL_PACKAGE_BUILD_COMMAND}}
 
   clp-tdl-package:
     deps: ["toolchains:rust"]
     dir: "{{.ROOT_DIR}}"
     cmd: |-
       . "{{.G_RUST_TOOLCHAIN_ENV_FILE}}"
-      cargo build --release -p clp-tdl-package
+      {{.G_CLP_TDL_PACKAGE_BUILD_COMMAND}}
 
   clp-mcp-server:
     - task: "uv-component"

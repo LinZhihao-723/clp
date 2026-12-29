@@ -1,5 +1,6 @@
 //! Spider TDL package `clp`, providing CLP compression and query tasks for Spider task executors.
 
+mod columns;
 pub mod common;
 mod task;
 #[cfg(test)]
@@ -14,17 +15,45 @@ use spider_tdl::TdlError;
 ///
 /// ## Forwarded from calls
 ///
+/// * [`check_cpu`]'s errors.
 /// * [`common::init_runtime`]'s errors, as [`TdlError::ExecutionError`].
 /// * [`common::init_config`]'s errors, as [`TdlError::ExecutionError`].
 /// * [`common::init_clp_home`]'s errors, as [`TdlError::ExecutionError`].
 /// * [`common::init_stderr_tracing_subscriber`]'s errors, as [`TdlError::ExecutionError`].
 fn package_init() -> Result<(), TdlError> {
+    check_cpu()?;
     common::init_runtime().map_err(|e| TdlError::ExecutionError(format!("{e:#}")))?;
     common::init_config().map_err(|e| TdlError::ExecutionError(format!("{e:#}")))?;
     common::init_clp_home().map_err(|e| TdlError::ExecutionError(format!("{e:#}")))?;
     common::init_stderr_tracing_subscriber().map_err(|e| {
         TdlError::ExecutionError(format!("failed to install the tracing subscriber: {e}"))
     })?;
+    Ok(())
+}
+
+/// Checks that the CPU has the features that this package is compiled for.
+///
+/// # Errors
+///
+/// ## Returned directly
+///
+/// * [`TdlError::ExecutionError`] if the CPU lacks one of the features.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+fn check_cpu() -> Result<(), TdlError> {
+    velox::cpu_features()
+        .into_iter()
+        .find(|(_, is_supported)| !is_supported)
+        .map_or(Ok(()), |(feature, _)| {
+            Err(TdlError::ExecutionError(format!(
+                "this package needs a CPU with `{feature}`"
+            )))
+        })
+}
+
+/// Does nothing, since the package isn't compiled for special features.
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+#[expect(clippy::unnecessary_wraps, reason = "for builds with special features")]
+const fn check_cpu() -> Result<(), TdlError> {
     Ok(())
 }
 

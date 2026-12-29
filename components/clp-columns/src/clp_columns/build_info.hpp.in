@@ -1,0 +1,10 @@
+#ifndef CLP_COLUMNS_BUILD_INFO_HPP
+#define CLP_COLUMNS_BUILD_INFO_HPP
+
+#include <string_view>
+
+namespace clp_columns {
+constexpr std::string_view cBuildInfo{"clp @CLP_COLUMNS_CLP_REVISION@"};
+}  // namespace clp_columns
+
+#endif  // CLP_COLUMNS_BUILD_INFO_HPP

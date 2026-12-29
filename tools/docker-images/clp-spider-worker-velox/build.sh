@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# Adds the Velox library to a Spider worker image.
+# Adds the libraries for aggregations, with Velox and without it, to a Spider worker image.
 # Usage: build.sh <clp-spider-worker image> [tag of the new image]
 
 set -o errexit

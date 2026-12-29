@@ -24,8 +24,8 @@ Run these in the root of the repository:
   run, and then `build/clp-velox/libclp_velox.so`.
 * `task clp-velox:test` runs the tests.
 * `task clp-velox:lint-check` checks the C++ code.
-* `task docker-images:spider-worker-velox BASE_IMAGE=<image>` adds the library to a
-  `clp-spider-worker` image.
+* `task docker-images:spider-worker-velox BASE_IMAGE=<image>` adds the library and that of
+  [clp-columns](../clp-columns) to a `clp-spider-worker` image.
 
 These variables can be set in the environment or after the task's name:
 

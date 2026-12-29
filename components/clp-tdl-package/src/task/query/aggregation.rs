@@ -1,16 +1,21 @@
-//! The task that aggregates a single archive with Velox.
+//! The task that aggregates a single archive.
 
 use anyhow::Context;
+use clp_aggregation_engine::DataFusionEngine;
+use clp_aggregation_engine::Engine;
+use clp_aggregation_engine::LoopEngine;
 use clp_rust_utils::archive::ArchiveUuid;
 use clp_rust_utils::clp_config::package::config::ArchiveOutputStorage;
 use clp_rust_utils::clp_config::package::config::SpiderTaskExecutorConfig;
 use clp_rust_utils::clp_config::package::config::StorageEngine;
 use clp_rust_utils::dataset::DatasetName;
+use clp_rust_utils::task_io::query::aggregation::AggregationEngine;
 use clp_rust_utils::task_io::query::aggregation::AggregationPlan;
 use spider_tdl::TaskContext;
 use spider_tdl::TdlError;
 use spider_tdl::task;
 
+use crate::columns;
 use crate::common::clp_home;
 use crate::common::spider_task_executor_config;
 use crate::task::utils::into_tdl_error;
@@ -60,7 +65,8 @@ fn run_task(
     .map_err(into_tdl_error)
 }
 
-/// Aggregates one archive with Velox and contributes its values to the plan's aggregators.
+/// Aggregates one archive with the query's engine and contributes its values to the plan's
+/// aggregators.
 ///
 /// # Errors
 ///
@@ -76,6 +82,8 @@ fn run_task(
 /// * [`AggregationPlan::aggregator_id`]'s errors.
 /// * [`velox::library`]'s errors.
 /// * [`velox::VeloxLibrary::aggregate_archive`]'s errors.
+/// * [`columns::library`]'s errors.
+/// * [`columns::ColumnsLibrary::aggregate_archive`]'s errors.
 /// * [`TaskContext::set_aggregator_update`]'s errors.
 ///
 /// # Panics
@@ -113,6 +121,7 @@ fn aggregate_archive(
         task_instance_id = ctx.task_instance_id(),
         dataset = % dataset,
         archive_uuid = % archive_uuid,
+        engine = % query.engine(),
         row_filter = % query.row_filter(),
         "CLP archive aggregation task started."
     );
@@ -125,12 +134,33 @@ fn aggregate_archive(
     let Some(location) = location.to_str() else {
         anyhow::bail!("the archive's path isn't valid Unicode");
     };
-    let library = velox::library(config.velox_aggregation.max_free_memory)?;
-    let aggregates = library.aggregate_archive(&ArchiveRequest {
+    let request = ArchiveRequest {
         location,
         archive_id: &archive_id,
         query,
-    })?;
+    };
+    let max_free_memory = config.velox_aggregation.max_free_memory;
+    let (aggregates, max_free_memory) = match query.engine() {
+        AggregationEngine::Velox => {
+            let library = velox::library(max_free_memory)?;
+            (
+                library.aggregate_archive(&request)?,
+                library.max_free_memory(),
+            )
+        }
+        engine @ (AggregationEngine::DataFusion | AggregationEngine::Loop) => {
+            let library = columns::library(max_free_memory)?;
+            let engine: &dyn Engine = if AggregationEngine::Loop == engine {
+                &LoopEngine::default()
+            } else {
+                &DataFusionEngine::default()
+            };
+            (
+                library.aggregate_archive(&request, engine)?,
+                library.max_free_memory(),
+            )
+        }
+    };
     assert_eq!(
         aggregates.values.len(),
         aggregator_ids.len(),
@@ -147,6 +177,7 @@ fn aggregate_archive(
         task_instance_id = ctx.task_instance_id(),
         dataset = % dataset,
         archive_uuid = % archive_uuid,
+        engine = % query.engine(),
         num_schemas_matched = stats.num_schemas_matched,
         num_schemas_scanned = stats.num_schemas_scanned,
         num_rows_scanned = stats.num_rows_scanned,
@@ -163,7 +194,7 @@ fn aggregate_archive(
         num_values_copied = stats.num_values_copied,
         num_table_bytes_decompressed = stats.num_table_bytes_decompressed,
         num_table_bytes_read = stats.num_table_bytes_read,
-        max_free_memory = library.max_free_memory(),
+        max_free_memory,
         "CLP archive aggregation task completed successfully."
     );
     Ok(())
@@ -185,9 +216,11 @@ mod tests {
     use clp_rust_utils::task_io::query::aggregation::Aggregate;
     use clp_rust_utils::task_io::query::aggregation::AggregateColumn;
     use clp_rust_utils::task_io::query::aggregation::AggregateColumnType;
+    use clp_rust_utils::task_io::query::aggregation::AggregationEngine;
     use clp_rust_utils::task_io::query::aggregation::AggregationPlan;
     use clp_rust_utils::task_io::query::aggregation::AggregationQuery;
     use clp_rust_utils::task_io::query::aggregation::MAX_NUM_AGGREGATES;
+    use clp_rust_utils::task_io::query::aggregation::RowFilter;
     use clp_rust_utils::types::non_empty_string::ExpectedNonEmpty;
     use non_empty_string::NonEmptyString;
     use spider_core::task::AggregatorId;
@@ -203,6 +236,7 @@ mod tests {
     use spider_tdl::ExecutionSuccessOutcome;
     use spider_tdl::TdlError;
 
+    use crate::test_utils::build_columns_stub;
     use crate::test_utils::build_velox_stub;
 
     const ARCHIVE_UUID: &str = "018e90e5-8b2a-4a61-a2fc-cac799936caf";
@@ -348,6 +382,74 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_arch = "x86_64"),
+        ignore = "the library for columns needs an x86-64 CPU"
+    )]
+    fn engine_of_the_query_aggregates_the_archive() -> anyhow::Result<()> {
+        if !is_child() {
+            return run_in_child_process(
+                "engine_of_the_query_aggregates_the_archive",
+                FS_CONFIG,
+                true,
+            );
+        }
+
+        // The other engines must work without Velox.
+        fs::remove_file(Path::new(&std::env::var(CLP_HOME_ENV_VAR)?).join("lib/libclp_velox.so"))?;
+        let archive_path = archive_path()?;
+        let column = AggregateColumn {
+            path: NonEmptyString::from_static_str("a"),
+            column_type: AggregateColumnType::Bigint,
+        };
+        for engine in [AggregationEngine::DataFusion, AggregationEngine::Loop] {
+            let mut plan = plan(vec![
+                Aggregate::Max(column.clone()),
+                Aggregate::CountAll,
+                Aggregate::Min(column.clone()),
+            ])?;
+            plan.query = plan.query.with_engine(engine, RowFilter::Velox)?;
+
+            fs::write(
+                &archive_path,
+                "condition int:0:2:0\ntable 0 3 -1,2,-3\ntable 0 1 -7",
+            )?;
+            assert_eq!(
+                execute(&plan, 3)?.expect("the archive can be aggregated"),
+                [
+                    (AggregatorId::new(0), AggregatorUpdateValue::Int64(-1)),
+                    (AggregatorId::new(1), AggregatorUpdateValue::Int64(3)),
+                    (AggregatorId::new(2), AggregatorUpdateValue::Int64(-7)),
+                ]
+            );
+            fs::write(
+                &archive_path,
+                "condition int:0:5:0\ntable 0 2 -1,-2\ntable 0 1 -7",
+            )?;
+            assert_eq!(
+                execute(&plan, 3)?.expect("the archive can be aggregated"),
+                [
+                    (AggregatorId::new(0), AggregatorUpdateValue::Null),
+                    (AggregatorId::new(1), AggregatorUpdateValue::Int64(0)),
+                    (AggregatorId::new(2), AggregatorUpdateValue::Null),
+                ]
+            );
+            fs::write(
+                &archive_path,
+                "condition\ntable 0 2 -1,-2\nfail 4 a table is cut off",
+            )?;
+            assert_eq!(
+                execution_error(&plan)?,
+                format!(
+                    "failed to aggregate archive {ARCHIVE_UUID} of dataset `default`: \
+                     ARCHIVE_READ: a table is cut off"
+                )
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn worker_without_the_library_fails_the_task() -> anyhow::Result<()> {
         if !is_child() {
             return run_in_child_process(
@@ -361,6 +463,15 @@ mod tests {
         let error = execution_error(&plan(vec![Aggregate::CountAll])?)?;
         assert!(
             error.contains("this worker was built without Velox"),
+            "{error}"
+        );
+        let mut plan = plan(vec![Aggregate::CountAll])?;
+        plan.query = plan
+            .query
+            .with_engine(AggregationEngine::Loop, RowFilter::Velox)?;
+        let error = execution_error(&plan)?;
+        assert!(
+            error.contains("this worker was built without the library for columns"),
             "{error}"
         );
         Ok(())
@@ -420,6 +531,7 @@ mod tests {
     /// * [`tempfile::tempdir`]'s errors.
     /// * [`fs::create_dir_all`]'s errors.
     /// * [`build_velox_stub`]'s errors.
+    /// * [`build_columns_stub`]'s errors.
     /// * [`fs::write`]'s errors.
     /// * [`std::env::current_exe`]'s errors.
     /// * [`Command::output`]'s errors.
@@ -433,6 +545,7 @@ mod tests {
         fs::create_dir_all(&library_directory)?;
         if has_library {
             build_velox_stub(&library_directory, "clp_velox", &[])?;
+            build_columns_stub(&library_directory, "clp_columns", &[])?;
         }
         let archive_directory = clp_home.path().join("var/data/archives/default");
         fs::create_dir_all(archive_directory)?;

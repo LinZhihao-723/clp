@@ -25,7 +25,7 @@ documented below.
 * `query::clp_s_extract_json`: Extract a single archive's log events as ordered JSON chunks and
   publish them to the stream output.
 * `query::clp_s_aggregate`: Compute the counts, sums, minimums and maximums of a query over a single
-  archive with Velox. The task has no outputs: it updates one Spider aggregator per distinct
+  archive with the query's engine: `velox`, `datafusion` or `loop`. The task has no outputs: it updates one Spider aggregator per distinct
   aggregate, and the aggregators combine the archives' values.
 
 #### Top-N search

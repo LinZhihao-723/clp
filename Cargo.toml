@@ -4,6 +4,7 @@ exclude = [
 ]
 members = [
     "components/api-server",
+    "components/clp-aggregation-engine",
     "components/clp-package-cli",
     "components/clp-rust-libs/clp-db",
     "components/clp-rust-libs/clp-db-macros",
@@ -22,6 +23,9 @@ edition = "2024"
 
 [workspace.dependencies]
 anyhow = "1.0.104"
+arrow-array = { version = "60.3.0", default-features = false }
+arrow-buffer = { version = "60.3.0", default-features = false }
+arrow-schema = { version = "60.3.0", default-features = false }
 async-stream = "0.3.6"
 async-trait = "0.1.92"
 aws-config = "1.10.1"
@@ -31,11 +35,18 @@ axum = { version = "0.8.9", features = ["json"] }
 bytes = "1.11.1"
 chrono = { version = "0.4.45", features = ["serde"] }
 clap = { version = "4.6.6", features = ["derive"] }
+clp-aggregation-engine = { path = "components/clp-aggregation-engine" }
 clp-db = { path = "components/clp-rust-libs/clp-db" }
 clp-db-macros = { path = "components/clp-rust-libs/clp-db-macros" }
 clp-rust-utils = { path = "components/clp-rust-libs/clp-rust-utils" }
 const_format = "0.2.36"
 dashmap = "6.2.1"
+datafusion-common = { version = "56.0.0", default-features = false }
+datafusion-execution = { version = "56.0.0", default-features = false }
+datafusion-expr = { version = "56.0.0", default-features = false }
+datafusion-functions-aggregate = { version = "56.0.0", default-features = false }
+datafusion-physical-expr = { version = "56.0.0", default-features = false }
+datafusion-physical-plan = { version = "56.0.0", default-features = false }
 futures = "0.3.33"
 http-body-util = "0.1.4"
 libloading = "0.8.9"

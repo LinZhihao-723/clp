@@ -29,6 +29,7 @@ use clp_rust_utils::task_io::query::aggregation::AggregateColumn;
 use clp_rust_utils::task_io::query::aggregation::AggregateColumnType;
 use clp_rust_utils::task_io::query::aggregation::AggregateFunction;
 use clp_rust_utils::task_io::query::aggregation::AggregateValue;
+use clp_rust_utils::task_io::query::aggregation::AggregationEngine;
 use clp_rust_utils::task_io::query::aggregation::AggregationQuery;
 use clp_rust_utils::task_io::query::aggregation::RowFilter;
 use non_empty_string::NonEmptyString;
@@ -240,6 +241,7 @@ pub struct AggregationRequest {
 
     pub time_range: TimeRange,
     pub ignore_case: bool,
+    pub engine: AggregationEngine,
     pub row_filter: RowFilter,
 
     /// How long the aggregation may take before its job is cancelled.
@@ -258,6 +260,7 @@ impl AggregationRequest {
     /// ## Forwarded from calls
     ///
     /// * [`AggregationQuery::new`]'s errors.
+    /// * [`AggregationQuery::with_engine`]'s errors.
     ///
     /// # Panics
     ///
@@ -273,7 +276,7 @@ impl AggregationRequest {
             },
             aggregates,
         )?
-        .with_row_filter(self.row_filter))
+        .with_engine(self.engine, self.row_filter)?)
     }
 }
 
@@ -1145,6 +1148,7 @@ mod tests {
     use clp_rust_utils::task_io::query::aggregation::AggregateColumn;
     use clp_rust_utils::task_io::query::aggregation::AggregateColumnType;
     use clp_rust_utils::task_io::query::aggregation::AggregateValue;
+    use clp_rust_utils::task_io::query::aggregation::AggregationEngine;
     use clp_rust_utils::task_io::query::aggregation::AggregationQuery;
     use clp_rust_utils::task_io::query::aggregation::RowFilter;
     use clp_rust_utils::types::non_empty_string::ExpectedNonEmpty;
@@ -1672,6 +1676,7 @@ mod tests {
             query_string: NonEmptyString::from_static_str("a: b"),
             time_range: TimeRange::new(Some(-5), Some(6))?,
             ignore_case: true,
+            engine: AggregationEngine::Velox,
             row_filter: RowFilter::ClpS,
             timeout_secs: None,
         };
@@ -1687,6 +1692,25 @@ mod tests {
         );
         assert_eq!(query.aggregates(), &[Aggregate::CountAll]);
         assert_eq!(query.row_filter(), RowFilter::ClpS);
+        assert_eq!(query.engine(), AggregationEngine::Velox);
+
+        let request = AggregationRequest {
+            engine: AggregationEngine::DataFusion,
+            ..request
+        };
+        let error = request
+            .to_query(vec![Aggregate::CountAll])
+            .expect_err("only Velox works with this row filter");
+        assert_eq!(
+            error.to_string(),
+            "the engine `datafusion` can't filter the rows with `clp-s`"
+        );
+        let request = AggregationRequest {
+            row_filter: RowFilter::Velox,
+            ..request
+        };
+        let query = request.to_query(vec![Aggregate::CountAll])?;
+        assert_eq!(query.engine(), AggregationEngine::DataFusion);
         Ok(())
     }
 
