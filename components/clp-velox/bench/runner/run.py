@@ -221,6 +221,15 @@ def difference(expected: list, values: list) -> str | None:
     return f"values {wrong} differ, expected {expected}" if wrong else None
 
 
+def in_order_of_round(variants: list[str], number: int) -> list[str]:
+    """Two variants run as A, B in one round and as B, A in the next. Three use all six orders in six rounds."""
+    if len(variants) < 3:
+        return variants[::-1] if number % 2 else variants
+    begin = number % len(variants)
+    rotated = variants[begin:] + variants[:begin]
+    return rotated[::-1] if number // len(variants) % 2 else rotated
+
+
 def machine() -> dict:
     cpu = next(line.split(":")[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
                if line.startswith("model name"))
@@ -308,7 +317,7 @@ def run_clients(clients: Clients, adapter, query, variant: str, args, line: dict
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--engine", choices=ADAPTERS, default="clp-velox")
-    parser.add_argument("--variants", help="comma-separated, default: all of the engine")
+    parser.add_argument("--variants", help="comma-separated, e.g. velox,datafusion,loop. Default: those of the engine's adapter")
     parser.add_argument("--forms", default="full", help="comma-separated: full, count, extremum")
     parser.add_argument("--worker-cpus", default="0-7", help="one worker for each CPU, pinned to it")
     parser.add_argument("--control-cpus", default="8-15")
@@ -334,7 +343,7 @@ def main() -> int:
         raise SystemExit(f"{args.output} or {args.state} exists")
     module, name = ADAPTERS[args.engine]
     adapter = getattr(importlib.import_module(module), name)()
-    variants = args.variants.split(",") if args.variants else adapter.variants
+    variants = args.variants.split(",") if args.variants else adapter.default_variants or adapter.variants
     if unknown := set(variants) - set(adapter.variants):
         raise SystemExit(f"unknown variants: {sorted(unknown)}")
     queries = load_queries(args.queries_file, args.forms.split(","), args.ids)
@@ -382,9 +391,7 @@ def main() -> int:
                 order = rng.sample(queries, len(queries))
                 for position, query in enumerate(order):
                     usable = [v for v in variants if adapter.supports(query, v)]
-                    # Each query runs as A, B in one round and as B, A in the next.
-                    if (number + queries.index(query)) % 2:
-                        usable.reverse()
+                    usable = in_order_of_round(usable, number + queries.index(query))
                     for variant in usable:
                         is_cold = scenario == "cold" and phase == "measured"
                         waited = clock_steps.wait(1.2 * longest.get((query.id, variant), 4) + 0.2)

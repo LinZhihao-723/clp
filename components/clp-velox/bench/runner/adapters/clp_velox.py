@@ -1,4 +1,5 @@
-"""Our engine: `clp-aggregate --stdin` in a CLP deployment, with Spider workers that load libclp_velox.so.
+"""Our engine: `clp-aggregate --stdin` in a CLP deployment, with Spider workers that load libclp_velox.so, or
+libclp_columns.so for the variants `datafusion` and `loop`.
 
 Needs BUILD, the directory of bench/integration/build-images.sh, and the settings of bench/config.sh and
 bench/integration/env.sh in the environment (session.sh sets them).
@@ -15,6 +16,7 @@ from pathlib import Path
 from adapters.base import BENCH, Adapter, Answer, EngineError, Resources, container_pids, containers, docker, images_of
 
 POLL_INTERVAL_MS = 1
+OTHER_ENGINES = ("datafusion", "loop")
 STATS = ("total_nanos", "open_nanos", "table_nanos", "filter_nanos", "column_nanos", "aggregation_nanos",
          "num_schemas_matched", "num_schemas_scanned", "num_schemas_counted", "num_rows_scanned", "num_rows_matched",
          "num_batches", "num_values_viewed", "num_values_copied", "num_table_bytes_decompressed",
@@ -48,7 +50,9 @@ def since(begin: float, end: float) -> float:
 class ClpVeloxAdapter(Adapter):
     name = "clp-velox"
     tested = True
-    variants = ["velox", "clp-s"]  # what filters the rows
+    # What filters the rows of Velox, or what filters and aggregates instead of Velox.
+    variants = ["velox", "clp-s", "datafusion", "loop"]
+    default_variants = ["velox", "clp-s"]  # images from before the other engines only know these
 
     def start(self, resources: Resources, state: Path) -> None:
         self.resources, self.state, self.client = resources, state, None
@@ -153,7 +157,8 @@ class ClpVeloxAdapter(Adapter):
             "aggregates": [f"{a['function']}({a['column']}:{a['column_type'].lower()})" if a["column"] else "count(*)"
                            for a in query.aggregates],
             "query": query.kql, "begin_ts": time_range.get("begin"), "end_ts": time_range.get("end"),
-            "row_filter": variant, "timeout_secs": int(timeout)}) + "\n")
+            "timeout_secs": int(timeout),
+            **({"engine": variant} if variant in OTHER_ENGINES else {"row_filter": variant})}) + "\n")
         self.client.stdin.flush()
         line = self.client.stdout.readline()
         if not line:
@@ -167,7 +172,8 @@ class ClpVeloxAdapter(Adapter):
                 raise EngineError(f"unexpected type {result['type']}")
             values.append(None if result["value"] is None else int(result["value"]))
         return Answer(values, answer["times_us"]["query"] / 1e6, None,
-                      {k: answer[k] for k in ("spider_job_id", "num_archives", "times_us", "poll_interval_ms")})
+                      {k: answer[k] for k in ("spider_job_id", "num_archives", "times_us", "poll_interval_ms")}
+                      | {"engine": variant if variant in OTHER_ENGINES else "velox"})
 
     def _job_lines(self, container: str, job_id: str, tail: int) -> list[tuple[float, dict]]:
         keys = (f'"job_id":"{job_id}"', f'"job_id":"Id {{ raw: {job_id},')
@@ -210,6 +216,7 @@ class ClpVeloxAdapter(Adapter):
                 num_started += message == STARTED
                 if message == COMPLETED:
                     task |= {name: fields[name] for name in STATS} | {
+                        "engine": fields.get("engine", "velox"),
                         "max_free_memory": fields["max_free_memory"], "archive": fields["archive_uuid"], "worker": index}
         complete = [t for t in tasks.values() if "archive" in t and all(e in t for e in EVENT_NAMES)]
         archives = {t["archive"] for t in complete}
@@ -217,6 +224,8 @@ class ClpVeloxAdapter(Adapter):
             raise EngineError(f"job {job_id} has {num_archives} archives, but the logs have {len(tasks)} tasks,"
                               f" {num_started} starts and {len(complete)} complete tasks of {len(archives)} archives")
 
+        if engines := {t["engine"] for t in complete} - {details["engine"]}:
+            raise EngineError(f"job {job_id}: tasks ran with {engines} instead of {details['engine']}")
         limits = {t["max_free_memory"] for t in complete}
         wanted = os.environ["MAX_FREE_MEMORY"]
         if len(limits) != 1 or (wanted and limits != {int(wanted)}):

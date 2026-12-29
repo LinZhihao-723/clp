@@ -50,6 +50,7 @@ class Adapter:
     name = ""
     tested = False
     variants = ["default"]  # e.g. the two row filters. The runner alternates them
+    default_variants: list[str] | None = None  # those without --variants, None for all
     num_clients = 1  # how many clients run at once
 
     def start(self, resources: Resources, state: Path) -> None:

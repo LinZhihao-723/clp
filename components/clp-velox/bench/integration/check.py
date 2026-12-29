@@ -10,6 +10,7 @@ Exits with 1 if a check failed. Details go to <directory>/check.jsonl.
 import collections
 import concurrent.futures
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -24,7 +25,14 @@ WORK = pathlib.Path(sys.argv[1]).resolve()
 BUILD = pathlib.Path((WORK / "build-directory").read_text().strip())
 ARCHIVES = WORK / "deployment/var/data/archives"
 PROJECT = "clp-package-" + (WORK / "deployment/var/log/instance-id").read_text().strip()
-LIBRARY = "/opt/clp/lib/libclp_velox.so"
+LIBRARIES = {name: f"/opt/clp/lib/{name}" for name in ("libclp_velox.so", "libclp_columns.so")
+             if name in (BUILD / "binaries.sha256").read_text()}
+# What aggregates and what filters the rows. Builds from before clp-columns only have Velox.
+ENGINES = [("velox", "velox"), ("velox", "clp-s")]
+if "libclp_columns.so" in LIBRARIES:
+    ENGINES += [("datafusion", "velox"), ("loop", "velox")]
+# Those that can run every query on numbers. The loop only knows the forms of the benchmark's queries.
+FULL_ENGINES = [engine for engine, row_filter in ENGINES if row_filter == "velox" and engine != "loop"]
 TDL_PACKAGE = "/opt/spider/packages/clp/libclp.so"
 num_checks = num_failed = 0
 details = (WORK / "check.jsonl").open("a")
@@ -61,10 +69,11 @@ class Client:
             raise RuntimeError(ready)
 
     def send(self, aggregates: list[str], query="*", begin_ts=None, end_ts=None, ignore_case=False, timeout_secs=300,
-             row_filter="velox"):
+             row_filter="velox", engine="velox"):
         self.process.stdin.write(json.dumps({
             "aggregates": aggregates, "query": query, "begin_ts": begin_ts, "end_ts": end_ts,
-            "ignore_case": ignore_case, "timeout_secs": timeout_secs, "row_filter": row_filter}) + "\n")
+            "ignore_case": ignore_case, "timeout_secs": timeout_secs, "row_filter": row_filter,
+            **({"engine": engine} if engine != "velox" else {})}) + "\n")
         self.process.stdin.flush()
 
     def receive(self) -> dict:
@@ -138,8 +147,16 @@ def options(query: dict) -> dict:
             if key in query}
 
 
-def is_refused_by_velox(answer: dict) -> bool:
-    return answer["status"] == "failed" and "results" not in answer and "UNSUPPORTED: Velox can only" in answer["error"]
+def is_refused(answer: dict, reason: str = "") -> bool:
+    return answer["status"] == "failed" and "results" not in answer and f"UNSUPPORTED: {reason}" in answer["error"]
+
+
+def is_string_filter_refused(answer: dict, engine: str) -> bool:
+    return is_refused(answer, "Velox can only filter numbers" if engine == "velox" else "only numbers, booleans and")
+
+
+def name_of(engine: str, row_filter: str) -> str:
+    return f"filtered by {row_filter}" if engine == "velox" else f"by {engine}"
 
 
 def task_events(job_id: str, workers: list[str]) -> dict[str, collections.Counter]:
@@ -175,7 +192,7 @@ PROBE = r"""
 for p in /proc/[0-9]*; do
   exe=$(readlink $p/exe) || continue
   case "$exe" in *spider-*|/opt/clp/bin/*) echo "${p#/proc/} runs $(sha256sum < $p/exe | cut -d' ' -f1) $exe";; esac
-  for m in $(grep -oE '/[^ ]*/(libclp|libclp_velox)\.so' $p/maps 2>/dev/null | sort -u); do
+  for m in $(grep -oE '/[^ ]*/(libclp|libclp_velox|libclp_columns)\.so' $p/maps 2>/dev/null | sort -u); do
     echo "${p#/proc/} maps $(sha256sum < $p/root$m | cut -d' ' -f1) $m"
   done
 done
@@ -188,8 +205,9 @@ def probe(container: str) -> list[tuple[str, str, str, str]]:
 
 
 def warm_up(client: Client) -> None:
-    for _ in range(3):
-        client.run(["count(*)"])
+    for engine in FULL_ENGINES:
+        for _ in range(3):
+            client.run(["count(*)"], engine=engine)
 
 
 def part_running() -> None:
@@ -199,39 +217,45 @@ def part_running() -> None:
     images = dict(line.split() for line in (BUILD / "images.txt").read_text().splitlines())
     release = "rust-targets/release/"
     wanted = {"clp-aggregate": built[release + "clp-aggregate"], "query-coordinator": built[release + "query-coordinator"],
-              "libclp.so": built[release + "libclp_tdl_package.so"], "libclp_velox.so": built["clp-velox/libclp_velox.so"]}
+              "libclp.so": built[release + "libclp_tdl_package.so"],
+              **{name: built[f"{name[3:-3].replace('_', '-')}/{name}"] for name in LIBRARIES}}
     for service in ("storage", "scheduler", "worker"):
         image = next(name for name in images if name.startswith(f"spider-{service}:"))
         for name in {"worker": ("spider-execution-manager", "spider-task-executor")}.get(service, (f"spider-{service}",)):
             wanted[name] = docker("run", "--rm", "--entrypoint", "sha256sum", image, f"/usr/local/bin/{name}").split()[0]
 
     seen = collections.defaultdict(set)
-    num_loaded = 0
+    num_loaded = collections.Counter()
     for service in ("query-coordinator", "spider-storage", "spider-scheduler", "spider-worker"):
         for container in containers(service):
             for _, how, digest, path in probe(container):
                 name = path.rsplit("/", 1)[1]
                 if name in wanted:
                     seen[name].add(digest)
-                    num_loaded += name == "libclp_velox.so"
+                    num_loaded[name] += 1
     for name, digest in wanted.items():
         check(f"every running {name} is the one that was built", seen[name] == {digest},
               digest[:16] if seen[name] == {digest} else f"{seen[name]} instead of {digest}")
-    print(f"       {num_loaded} task executors in {len(containers('spider-worker'))} workers have loaded {LIBRARY}")
-    linked = [line for line in docker("exec", containers("spider-worker")[0], "ldd", LIBRARY).splitlines()
-              if "not found" in line]
-    check("the library finds all of its dependencies in the worker", not linked, linked or "")
+    for name, path in LIBRARIES.items():
+        print(f"       {num_loaded[name]} task executors in {len(containers('spider-worker'))} workers have loaded {path}")
+        linked = [line for line in docker("exec", containers("spider-worker")[0], "ldd", path).splitlines()
+                  if "not found" in line]
+        check(f"{name} finds all of its dependencies in the worker", not linked, linked or "")
     check("the client ends when its input ends", client.close() == 0)
 
 
 def part_generated() -> None:
     client = Client("generated")
+    num_refused = 0
     for query in generated_queries():
-        for row_filter in ("velox", "clp-s"):
-            name = f"generated {query['id']}, filtered by {row_filter}"
-            answer = client.run(**options(query) | {"row_filter": row_filter})
+        for engine, row_filter in ENGINES:
+            name = f"generated {query['id']}, {name_of(engine, row_filter)}"
+            answer = client.run(**options(query) | {"row_filter": row_filter, "engine": engine})
             if row_filter == "velox" and "row_filter" in query:
-                check(f"{name}, is refused", is_refused_by_velox(answer), answer["error"])
+                check(f"{name}, is refused", is_string_filter_refused(answer, engine), answer["error"])
+                continue
+            if engine == "loop" and is_refused(answer):
+                num_refused += 1
                 continue
             problems = differences(answer, query["expected"])
             if answer["num_archives"] != query["num_archives"]:
@@ -239,19 +263,28 @@ def part_generated() -> None:
             shown = [result["value"] for result in answer["results"]] if "results" in answer else answer["error"][-60:]
             check(name, not problems, problems or shown)
 
+    print(f"       the loop refused {num_refused} more queries, as it may")
+
     query = next(q for q in generated_queries() if q["id"] == "sum-that-depends-on-the-order")
-    sums = collections.Counter()
-    problems = []
-    for _ in range(20):
-        answer = client.run(**options(query))
-        problems += differences(answer, query["expected"])
-        sums[answer["results"][1]["value"]] += 1
-    check("20 runs of a sum that depends on the order are within the tolerance", not problems, problems or dict(sums))
+    for engine in FULL_ENGINES:
+        sums = collections.Counter()
+        problems = []
+        for _ in range(20):
+            answer = client.run(**options(query), engine=engine)
+            problems += differences(answer, query["expected"])
+            sums[answer["results"][1]["value"]] += 1
+        check(f"20 runs of a sum that depends on the order are within the tolerance, by {engine}", not problems,
+              problems or dict(sums))
     answer = client.run(["sum(mixed)"])
     check("a column of two types needs its type", "several types" in (answer["error"] or ""), answer["error"])
-    answer = client.run(["count(*)"], query='level < "WARN"')
-    check("a comparison that no column type supports is refused, as in a search",
-          answer["status"] == "failed" and "INVALID_QUERY" in answer["error"], answer["error"])
+    for engine in FULL_ENGINES:
+        answer = client.run(["count(*)"], query='level < "WARN"', engine=engine)
+        check(f"a comparison that no column type supports is refused by {engine}, as in a search",
+              answer["status"] == "failed" and "INVALID_QUERY" in answer["error"], answer["error"])
+    if "loop" in dict(ENGINES):
+        answer = client.run(["count(*)"], row_filter="clp-s", engine="datafusion")
+        check("only Velox can use the filter of clp-s",
+              answer["status"] == "failed" and "can't filter the rows with `clp-s`" in answer["error"], answer["error"])
     client.close()
 
     selected = [q for q in generated_queries() if q["num_archives"] == 20 and "error" not in q["expected"][0]]
@@ -261,8 +294,10 @@ def part_generated() -> None:
         problems = []
         for i in range(2 * len(selected)):
             query = selected[(i * (offset + 1) + offset) % len(selected)]
-            problems += [f"{query['id']}: {text}"
-                         for text in differences(client.run(**options(query)), query["expected"])]
+            # In turns, so that each executor uses all libraries.
+            engine = "velox" if "row_filter" in query else FULL_ENGINES[(i + offset) % len(FULL_ENGINES)]
+            problems += [f"{query['id']}, {engine}: {text}"
+                         for text in differences(client.run(**options(query), engine=engine), query["expected"])]
         client.close()
         return problems
 
@@ -282,15 +317,16 @@ def part_mongodb() -> None:
     if not has_mongodb():
         return
     client = Client("mongodb")
-    for row_filter in ("velox", "clp-s") * 2:
+    for engine, row_filter in ENGINES * 2:
         for query in mongodb_queries():
-            answer = client.run(**options(query) | {"row_filter": row_filter})
+            answer = client.run(**options(query) | {"row_filter": row_filter, "engine": engine})
             if row_filter == "velox" and '"' in query["query"]:
-                check(f"mongodb {query['id']} with strings is refused by velox", is_refused_by_velox(answer), answer["error"])
+                check(f"mongodb {query['id']} with strings is refused by {engine}", is_string_filter_refused(answer, engine),
+                      answer["error"])
                 continue
             problems = differences(answer, query["expected"])
             values = [result["value"] for result in answer.get("results", [])]
-            check(f"mongodb {query['id']}, filtered by {row_filter}", not problems,
+            check(f"mongodb {query['id']}, {name_of(engine, row_filter)}", not problems,
                   problems or f"{answer['num_archives']} archives, {answer['times_us']['query'] / 1e6:.2f} s, {values}")
     client.close()
 
@@ -351,18 +387,27 @@ def has_saved(answer: dict) -> tuple[bool, list]:
         f"SELECT HEX(serialized_aggregator_state) FROM jobs WHERE id = {int(answer['spider_job_id'])};")
     persisted, _ = decode(bytes.fromhex(state))
     # Per aggregator: [operation, [{type: value}, count]]. Integers have 128 bits, so that their sum can't overflow early.
+    # Spider with run-time updates puts the first aggregator's ID in front, which is 0 for a job without a parent.
+    is_root = len(persisted) == 2 or persisted[0] == 0
     saved = []
-    for _, [cell, *_] in persisted[0]:
+    for _, [cell, *_] in persisted[-2]:
         [value] = cell.values()
         saved.append(int.from_bytes(value, "big", signed=True) if isinstance(value, bytes) else value)
-    return saved == [type(value)(result["value"]) for value, result in zip(saved, answer["results"], strict=True)], saved
+    wanted = [type(value)(result["value"]) for value, result in zip(saved, answer["results"], strict=True)]
+    return is_root and not persisted[-1] and saved == wanted, saved
 
 
 def part_storage() -> None:
+    for engine in FULL_ENGINES:
+        check_storage(engine)
+
+
+def check_storage(engine: str) -> None:
     """Shows that no task and not the client combines the archives' values, but the storage service."""
+    print(f"       by {engine}")
     client = Client("generated")
     query = next(q for q in generated_queries() if q["id"] == "eight-over-everything")
-    answer = client.run(**options(query))
+    answer = client.run(**options(query), engine=engine)
     client.close()
     check("the query has the right values", not differences(answer, query["expected"]))
     job_id = answer["spider_job_id"]
@@ -407,19 +452,20 @@ def part_damage() -> None:
     cases = [("missing", None), ("empty", b""), ("cut in half", original[:size // 2]),
              ("without its last byte", original[:-1]), ("overwritten at its start", b"\xff" * 64 + original[64:]),
              ("with 200 zeros in its middle", original[:size // 2] + bytes(200) + original[size // 2 + 200:])]
-    for name, content in cases:
+    for (name, content), engine in itertools.product(cases, FULL_ENGINES):
         replace(path, content)
         try:
-            answer = client.run(**options(query))
+            answer = client.run(**options(query), engine=engine)
         finally:
             path.unlink(missing_ok=True)
             path.write_bytes(original)
         error = answer["error"] or ""
-        check(f"an archive that is {name} fails the query and is named",
+        check(f"an archive that is {name} fails the query by {engine} and is named",
               answer["status"] == "failed" and "results" not in answer and path.name in error and "ARCHIVE_READ" in error
               and " src/clp_s/" in error,
               error[-110:] if error else answer)
-        check(f"the next query after it is right", not differences(client.run(**options(query)), query["expected"]))
+        check(f"the next query after it is right",
+              not differences(client.run(**options(query), engine=engine), query["expected"]))
 
     damaged_archives = BENCH / "integration/damaged-archives"
     crashing = sorted(damaged_archives.glob("crash-*"))
@@ -427,17 +473,21 @@ def part_damage() -> None:
         check("the archives that end the executor are there", len(crashing) == 2, f"{len(crashing)} archives")
     else:
         print("       skipped the archives that end the executor, since integration/damaged-archives doesn't exist")
-    for damaged in crashing:
+    # The second archive is damaged in a part that every engine reads.
+    runs = [(damaged, "velox") for damaged in crashing]
+    runs += [(damaged, engine) for damaged in crashing if "schema-tree" in damaged.name for engine in FULL_ENGINES[1:]]
+    for damaged, engine in runs:
         before = {worker: executors(worker) for worker in containers("spider-worker")}
         replace(path, damaged.read_bytes())
         start = time.monotonic()
         try:
-            answer = client.run(["count(*)"], 's: "value 1*" OR a: v2', row_filter="clp-s")
+            answer = client.run(["count(*)"], 's: "value 1*" OR a: v2', row_filter="clp-s") if engine == "velox" else \
+                client.run(["count(*)"], engine=engine)
         finally:
             path.unlink(missing_ok=True)
             path.write_bytes(original)
         seconds = time.monotonic() - start
-        check(f"{damaged.name}, which ends the executor with a segmentation fault, fails the query",
+        check(f"{damaged.name}, which ends the executor with a segmentation fault, fails the query by {engine}",
               answer["status"] == "failed" and "results" not in answer, f"after {seconds:.1f} s: {answer['error']}")
         warm_up(client)
         after = {worker: executors(worker) for worker in containers("spider-worker")}
