@@ -831,7 +831,7 @@ Then run all steps, from the download to the checked archives:
 "$BENCH/integration/build-images.sh" "$WORK/build"
 ```
 
-- **The first script** builds Spider's three images, with Rust 1.100.1. `task docker:build` in Spider would take the newest stable Rust.
+- **The first script** builds Spider's three images, with the Rust version of CLP's toolchain (1.100.1 when we measured). `task docker:build` in Spider would take the newest stable Rust.
 - **The second one** builds the library with Velox, the CLP package and the worker image. At the end it prints the IDs of all images.
 - `JOBS` is the number of parallel compiler processes, 3 by default. On our machine with 23.5 GiB, builds of Velox with more were killed twice because the host ran out of memory.
 

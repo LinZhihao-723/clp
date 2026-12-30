@@ -1,0 +1,46 @@
+{
+  "about": "SQL forms of each query for the trial with Presto. The first form of a query is the one that was planned.",
+  "queries": {
+    "Q1": {
+      "plan": "SELECT msg, COUNT(*) AS n FROM clp.default.mongodb WHERE CLP_GET_BIGINT('attr.durationMillis') > 100 GROUP BY msg ORDER BY n DESC, msg LIMIT 10",
+      "get-string": "SELECT msg, COUNT(*) AS n FROM (SELECT CLP_GET_STRING('msg') AS msg FROM clp.default.mongodb WHERE CLP_GET_BIGINT('attr.durationMillis') > 100) GROUP BY msg ORDER BY n DESC, msg LIMIT 10"
+    },
+    "Q2": {
+      "plan": "SELECT COUNT(DISTINCT msg) FROM clp.default.mongodb",
+      "group-by": "SELECT COUNT(msg) FROM (SELECT msg FROM clp.default.mongodb GROUP BY msg)",
+      "get-string": "SELECT COUNT(DISTINCT CLP_GET_STRING('msg')) FROM clp.default.mongodb",
+      "not-null": "SELECT COUNT(DISTINCT msg) FROM clp.default.mongodb WHERE msg IS NOT NULL"
+    },
+    "Q3": {
+      "plan": "SELECT ctx, SUM(CLP_GET_BIGINT('attr.durationMillis')) FROM clp.default.mongodb GROUP BY ctx",
+      "inner": "SELECT ctx, SUM(d) FROM (SELECT ctx, CLP_GET_BIGINT('attr.durationMillis') AS d FROM clp.default.mongodb) GROUP BY ctx"
+    },
+    "Q4": {
+      "plan": "SELECT ctx, msg, COUNT(*) FROM clp.default.mongodb GROUP BY ctx, msg",
+      "get-string": "SELECT ctx, msg, COUNT(*) FROM (SELECT CLP_GET_STRING('ctx') AS ctx, CLP_GET_STRING('msg') AS msg FROM clp.default.mongodb) GROUP BY ctx, msg"
+    },
+    "Q5": {
+      "plan": "SELECT msg, COUNT(*) AS n FROM clp.default.mongodb GROUP BY msg ORDER BY n DESC, msg LIMIT 10",
+      "get-string": "SELECT msg, COUNT(*) AS n FROM (SELECT CLP_GET_STRING('msg') AS msg FROM clp.default.mongodb) GROUP BY msg ORDER BY n DESC, msg LIMIT 10"
+    },
+    "Q6": {
+      "plan": "SELECT msg, COUNT(DISTINCT ctx) FROM clp.default.mongodb GROUP BY msg",
+      "group-by": "SELECT msg, COUNT(ctx) FROM (SELECT msg, ctx FROM clp.default.mongodb GROUP BY msg, ctx) GROUP BY msg"
+    },
+    "Q7": {
+      "plan": "SELECT ns, COUNT(*), SUM(d), SUM(r) FROM (SELECT CLP_GET_STRING('attr.ns') AS ns, CLP_GET_BIGINT('attr.durationMillis') AS d, CLP_GET_BIGINT('attr.reslen') AS r FROM clp.default.mongodb) GROUP BY ns",
+      "direct": "SELECT CLP_GET_STRING('attr.ns'), COUNT(*), SUM(CLP_GET_BIGINT('attr.durationMillis')), SUM(CLP_GET_BIGINT('attr.reslen')) FROM clp.default.mongodb GROUP BY CLP_GET_STRING('attr.ns')",
+      "union": "SELECT CLP_GET_STRING('attr.ns'), COUNT(*), SUM(CLP_GET_BIGINT('attr.durationMillis')), SUM(CLP_GET_BIGINT('attr.reslen')) FROM clp.default.mongodb WHERE CLP_GET_STRING('attr.ns') IS NOT NULL GROUP BY CLP_GET_STRING('attr.ns') UNION ALL SELECT CAST(NULL AS VARCHAR), COUNT(*), SUM(CLP_GET_BIGINT('attr.durationMillis')), SUM(CLP_GET_BIGINT('attr.reslen')) FROM clp.default.mongodb WHERE CLP_GET_STRING('attr.ns') IS NULL"
+    },
+    "Q8": {
+      "plan": "SELECT k, COUNT(*) AS n FROM (SELECT CLP_GET_STRING('attr.command.filter._id') AS k FROM clp.default.mongodb) WHERE k IS NOT NULL GROUP BY k ORDER BY n DESC, k LIMIT 10",
+      "filter-inside": "SELECT k, COUNT(*) AS n FROM (SELECT CLP_GET_STRING('attr.command.filter._id') AS k FROM clp.default.mongodb WHERE CLP_GET_STRING('attr.command.filter._id') IS NOT NULL) GROUP BY k ORDER BY n DESC, k LIMIT 10",
+      "direct": "SELECT CLP_GET_STRING('attr.command.filter._id') AS k, COUNT(*) AS n FROM clp.default.mongodb WHERE CLP_GET_STRING('attr.command.filter._id') IS NOT NULL GROUP BY CLP_GET_STRING('attr.command.filter._id') ORDER BY n DESC, k LIMIT 10"
+    },
+    "Q9": {
+      "plan": "SELECT COUNT(DISTINCT CLP_GET_STRING('attr.command.filter._id')) FROM clp.default.mongodb",
+      "not-null": "SELECT COUNT(DISTINCT CLP_GET_STRING('attr.command.filter._id')) FROM clp.default.mongodb WHERE CLP_GET_STRING('attr.command.filter._id') IS NOT NULL",
+      "group-by": "SELECT COUNT(*) FROM (SELECT k FROM (SELECT CLP_GET_STRING('attr.command.filter._id') AS k FROM clp.default.mongodb WHERE CLP_GET_STRING('attr.command.filter._id') IS NOT NULL) GROUP BY k)"
+    }
+  }
+}

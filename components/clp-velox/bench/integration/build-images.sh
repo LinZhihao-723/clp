@@ -27,6 +27,11 @@ docker tag "$(<build/clp-package-image.id)" "clp-package:$TAG"
 cp -a build/clp-package "$OUT/package"
 
 (cd build && sha256sum clp-velox/libclp_velox.so clp-columns/libclp_columns.so core/clp-s rust-targets/release/{libclp_tdl_package.so,clp-aggregate,query-coordinator}) > "$OUT/binaries.sha256"
+{
+    echo "clp $(git rev-parse HEAD)"
+    git status --short
+    echo "spider $(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "spider-worker:$SPIDER_TAG")"
+} > "$OUT/sources.txt"
 for image in "clp-package:$TAG" "clp-spider-worker:$TAG" "clp-spider-worker-velox:$TAG" \
     "spider-"{worker,storage,scheduler}":$SPIDER_TAG"; do
     docker image inspect --format '{{.Id}}' "$image" | sed "s|^|$image |"

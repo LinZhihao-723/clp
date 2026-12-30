@@ -1,0 +1,6 @@
+{"id": "msg-slow", "where": "attr.durationMillis > 100", "group": ["msg"], "fields": []}
+{"id": "msg", "where": null, "group": ["msg"], "fields": []}
+{"id": "ctx", "where": null, "group": ["ctx"], "fields": ["attr.durationMillis"]}
+{"id": "ctx-msg", "where": null, "group": ["ctx", "msg"], "fields": []}
+{"id": "ns", "where": null, "group": ["attr.ns"], "fields": ["attr.durationMillis", "attr.reslen"]}
+{"id": "filter-id", "where": null, "group": ["attr.command.filter._id"], "fields": []}

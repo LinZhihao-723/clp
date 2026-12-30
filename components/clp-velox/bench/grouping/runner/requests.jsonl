@@ -1,0 +1,9 @@
+{"id":"Q1","request":{"query":"attr.durationMillis > 100","group_by":["msg"],"aggregates":["count(*)"],"order_by":"count(*) desc","limit":10}}
+{"id":"Q2","request":{"aggregates":["count(distinct msg)"]}}
+{"id":"Q3","request":{"group_by":["ctx"],"aggregates":["sum(attr.durationMillis)"]}}
+{"id":"Q4","request":{"group_by":["ctx","msg"],"aggregates":["count(*)"]}}
+{"id":"Q5","request":{"group_by":["msg"],"aggregates":["count(*)"],"order_by":"count(*) desc","limit":10}}
+{"id":"Q6","request":{"group_by":["msg"],"aggregates":["count(distinct ctx)"]}}
+{"id":"Q7","request":{"group_by":["attr.ns"],"aggregates":["count(*)","sum(attr.durationMillis)","sum(attr.reslen)"]}}
+{"id":"Q8","request":{"query":"attr.command.filter._id: *","group_by":["attr.command.filter._id"],"aggregates":["count(*)"],"order_by":"count(*) desc","limit":10}}
+{"id":"Q9","request":{"query":"attr.command.filter._id: *","aggregates":["count(distinct attr.command.filter._id)"]}}

@@ -1,0 +1,23 @@
+[package]
+name = "load-client"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1.0.104"
+clap = { version = "4.6.6", features = ["derive"] }
+clp-rust-utils = { path = "../../../../clp-rust-libs/clp-rust-utils" }
+non-empty-string = { version = "0.2.6", features = ["serde"] }
+query-coordinator = { path = "../../../../query-coordinator" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+tokio = { version = "1.53.1", features = ["macros", "rt", "signal", "sync", "time"] }
+tokio-util = "0.7.19"
+
+[patch."https://github.com/y-scope/spider.git"]
+spider-client = { path = "../../../../../../spider/components/spider-client" }
+spider-core = { path = "../../../../../../spider/components/spider-core" }
+spider-tdl = { path = "../../../../../../spider/components/spider-tdl" }

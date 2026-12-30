@@ -4,6 +4,7 @@
 #   deployment.sh start|stop|project|database <directory>
 #   deployment.sh sql <directory> [mariadb client flags...]   SQL on stdin
 # Ports are PORT_BASE+{306 database, 17 MongoDB, 51 Spider, 1 API server, 3 listener, 400 web UI}. Retention is off.
+# SPIDER_SCHEDULER: settings of the scheduler, e.g. "dispatch_queue_capacity: 256, tick_interval_ms: 1". Default: as delivered.
 set -o errexit -o nounset -o pipefail
 . "$(dirname "$(readlink -f "$0")")/../config.sh"
 need CLP_PACKAGE WORKER_IMAGE
@@ -15,6 +16,8 @@ if [[ $cmd == new ]]; then
     [[ ! -e $W ]] || { echo "$W exists"; exit 2; }
     mkdir -p "$W"; W=$(readlink -f "$W"); P=$PORT_BASE
     cp -a "$(readlink -f "$CLP_PACKAGE")" "$W/package"
+    scheduler=
+    [[ -z ${SPIDER_SCHEDULER:-} ]] || scheduler=", scheduler: {policy: resource_group_round_robin, config: {$SPIDER_SCHEDULER}}"
     cat > "$W/clp-config.yaml" <<YAML
 telemetry: {disable: true}
 data_directory: $W/var/data
@@ -30,7 +33,7 @@ stream_output: {storage: {type: fs, directory: $W/var/data/streams}}
 bundled: [database, results_cache]
 database: {type: mariadb, host: localhost, port: $((P + 306))}
 results_cache: {host: localhost, port: $((P + 17)), retention_period: null}
-spider: {host: localhost, port: $((P + 51)), worker: {pools: {general: {replicas: $INGEST_WORKERS}, compression: {replicas: 0}, query: {replicas: 0}}}}
+spider: {host: localhost, port: $((P + 51)), worker: {pools: {general: {replicas: $INGEST_WORKERS}, compression: {replicas: 0}, query: {replicas: 0}}}$scheduler}
 api_server: {host: localhost, port: $((P + 1)), query_result_listener: {port: $((P + 3))}}
 webui: {host: localhost, port: $((P + 400))}
 YAML

@@ -12,6 +12,7 @@ Paths here are relative to this directory, and the commands run in `components/c
 | Runner, adapter for our engine, comparisons with `clp-s`, tables: `runner/` | done, results in [REPORT.md](REPORT.md#1-what-was-compared-and-the-results) |
 | Adapter for Presto: `runner/adapters/presto.py` | done, results in [REPORT.md](REPORT.md#1-what-was-compared-and-the-results), setup in `presto/README.md` |
 | Raw results: `results/` | The result lines of the four sessions in [REPORT.md](REPORT.md#87-results), compressed |
+| Queries with GROUP BY and COUNT(DISTINCT), also 1,000 at once: `grouping/` | A benchmark of its own, see [grouping/README.md](grouping/README.md) |
 
 **The dataset has integers only.** The full profile finds 177 numeric fields and not one floating point number. So the benchmark covers BIGINT, and says nothing about DOUBLE: neither its speed nor NaN, infinity, rounding, or sums that depend on the order of the archives. Tests on small generated archives cover those cases.
 
